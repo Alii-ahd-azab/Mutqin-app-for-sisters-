@@ -247,9 +247,12 @@ const MainApp: React.FC = () => {
     const members = allUsers
       .filter((u) => u.role === 'member' && u.is_active && !!u.batch_joined_at)
       .map((u) => ({ id: u.id, name: u.name, phone: u.phone, joined_at: u.batch_joined_at }));
-    const delays = computeMembersDelays(members, cycleInfo, activeDates, recitations, revisions, today);
+    const delays = computeMembersDelays(members, cycleInfo, activeDates, recitations, revisions, today, {
+      tests: peerTests,
+      passedAttempts: peerTestAttempts.filter((a) => a.status === 'passed'),
+    });
     return buildBatchAdminAlerts(batch, members, delays);
-  }, [alertBatches, selectedBatchId, settings, cycleInfo, allUsers, restDays, recitations, revisions]);
+  }, [alertBatches, selectedBatchId, settings, cycleInfo, allUsers, restDays, recitations, revisions, peerTests, peerTestAttempts]);
 
   useEffect(() => {
     const others = alertBatches.filter((b) => b.id !== selectedBatchId);
@@ -611,6 +614,8 @@ const MainApp: React.FC = () => {
               restDays={restDays}
               recitations={recitations}
               revisions={revisions}
+              peerTests={peerTests}
+              peerTestAttempts={peerTestAttempts}
               onAddMember={handleAddMember}
               onUpdateMember={handleUpdateMember}
               onMoveMember={handleMoveMember}

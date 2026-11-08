@@ -18,6 +18,8 @@ import { PeerTestingModal } from './PeerTestingModal';
 import { getQuarterInfo, getQuarterBounds, getRangeBounds } from '../data/quranData';
 import {
   calculateMemberRequiredQuarter,
+  applyMandatoryCheckpoint,
+  memberCheckpoint,
   getHijriDate,
   getActiveCycleDates,
   calculateMemberRevisionStatus,
@@ -154,11 +156,28 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   const hasReviewedToday = Boolean(todayRevision);
 
   // Calculate personal required quarter for current user
-  const userQuarterStatus = calculateMemberRequiredQuarter(
+  const rawQuarterStatus = calculateMemberRequiredQuarter(
     currentUser.id,
     cycleInfo.quarter_of_day,
     recitations
   );
+  // The mandatory peer-test checkpoint (one shared rule with the database guard and the server):
+  // while a live mandatory test she has not passed stops her next quarter, the quarters after its
+  // range are not owed — not overdue, not «مؤهلة للإقصاء», no warning. A missing quarter inside the
+  // range is still owed (she may recite it, so she is not blocked).
+  const checkpointGate = applyMandatoryCheckpoint(
+    rawQuarterStatus,
+    cycleInfo.quarter_of_day,
+    cycleInfo.has_started
+      ? memberCheckpoint({ tests: peerTests, passedAttempts: peerTestAttempts.filter((a) => a.status === 'passed') }, currentUser.id)
+      : null
+  );
+  const userQuarterStatus = {
+    ...rawQuarterStatus,
+    pastMissedQuarters: checkpointGate.owedPastMissedQuarters,
+    pastMissedQuartersCount: checkpointGate.owedPastMissedQuarters.length,
+    isBehind: checkpointGate.owedPastMissedQuarters.length > 0,
+  };
 
   // Active program cycle dates (excluding rest days and pauses)
   const activeCycleDates = useMemo(() => {
@@ -241,14 +260,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
         (a) => a.test_id === liveTest.id && a.candidate_id === currentUser.id && a.status === 'passed'
       )
   );
-  const nextQuarterToRecite = isAllCaughtUp ? cycleInfo.quarter_of_day + 1 : userQuarterStatus.requiredQuarter;
-  const isBlockedByPeerTest = Boolean(
-    liveTest &&
-      liveTest.test_type === 'mandatory' &&
-      !hasPassedLiveTest &&
-      cycleInfo.has_started &&
-      nextQuarterToRecite > liveTest.range_end
-  );
+  const isBlockedByPeerTest = Boolean(cycleInfo.has_started && checkpointGate.blockingTest);
   const currentRecitationQuarterNum = isAllCaughtUp
     ? cycleInfo.quarter_of_day
     : userQuarterStatus.requiredQuarter;
@@ -989,6 +1001,14 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                     ? `مواكبة لآخر نشاط (الربع ${cycleInfo.quarter_of_day})`
                     : `مواكبة للخطة (الربع ${cycleInfo.quarter_of_day})`}
                 </span>
+              ) : isBlockedByPeerTest ? (
+                <span
+                  id="tasmia-waiting-test-badge"
+                  className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold bg-pink-50 text-pink-800 border border-pink-200"
+                >
+                  <Clock className="w-3.5 h-3.5 text-pink-600" />
+                  بانتظار اجتياز الاختبار الإلزامي
+                </span>
               ) : userQuarterStatus.isBehind ? (
                 <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
                   <Clock className="w-3.5 h-3.5 text-amber-600" />
@@ -1012,6 +1032,8 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                     ? isNonProgressDay
                       ? 'ربع آخر يوم نشاط للمجموعة:'
                       : 'آخر ربع مقرر للمجموعة اليوم:'
+                    : isBlockedByPeerTest
+                    ? 'الربع التالي بعد اجتياز الاختبار الإلزامي:'
                     : userQuarterStatus.isBehind
                     ? 'الربع المطلوب منكِ تسميعه الآن (تعويض سابق):'
                     : isNonProgressDay

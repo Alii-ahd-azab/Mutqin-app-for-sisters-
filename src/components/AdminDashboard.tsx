@@ -8,6 +8,8 @@ import {
   RestDay,
   RecitationLog,
   RevisionLog,
+  PeerTest,
+  PeerTestAttempt,
   CycleInfo,
   DistantReviewAssignment,
   DistantReviewCompletion,
@@ -15,7 +17,6 @@ import {
 } from '../types';
 import { getQuarterInfo } from '../data/quranData';
 import {
-  calculateMemberRequiredQuarter,
   getCurrentWeekRange,
   getHijriDate,
   getActiveCycleDates,
@@ -25,6 +26,7 @@ import {
   joinedOnDateFromTimestamp,
   computeMemberDelayStatus,
   calculateMemberDistantReviewStatus,
+  memberCheckpoint,
 } from '../lib/calculations';
 import { api } from '../api/client';
 import {
@@ -81,6 +83,9 @@ interface AdminDashboardProps {
   restDays: RestDay[];
   recitations: RecitationLog[];
   revisions: RevisionLog[];
+  // The cycle's peer tests and attempts: the mandatory checkpoint (quarters it forbids are not overdue)
+  peerTests: PeerTest[];
+  peerTestAttempts: PeerTestAttempt[];
   onAddMember: (payload: NewAccountPayload) => Promise<void>;
   onUpdateMember: (id: string, payload: AdminAccountUpdate) => Promise<void>;
   // Moves a member to another batch (server determines her current batch)
@@ -121,6 +126,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   restDays,
   recitations,
   revisions,
+  peerTests,
+  peerTestAttempts,
   onAddMember,
   onUpdateMember,
   onMoveMember,
@@ -254,6 +261,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [users]
   );
 
+  // The mandatory peer-test checkpoint of this cycle (same shared rule as the database guard).
+  const checkpointData = useMemo(
+    () => ({ tests: peerTests, passedAttempts: peerTestAttempts.filter((a) => a.status === 'passed') }),
+    [peerTests, peerTestAttempts]
+  );
+
   // Status for each active member today
   const membersTodayStatus = useMemo(() => {
     return activeMemberUsers.map((m) => {
@@ -274,6 +287,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         revisions,
         todayDate: cycleInfo.today_date,
         joinedOnDate: joinedOnDateFromTimestamp(m.batch_joined_at),
+        checkpoint: memberCheckpoint(checkpointData, m.id),
       });
 
       const {
@@ -327,12 +341,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         isSeverelyBehindRevision,
         isSeverelyBehind,
         severeReasons,
+        waitingForTest: delay.blockingMandatoryTest,
         totalRecitations,
         totalRevisions,
         totalTimesListened,
       };
     });
-  }, [activeMemberUsers, recitations, revisions, cycleInfo.today_date, cycleInfo.quarter_of_day, activeCycleDates, cycleDistantReviews, distantCompletions, settings, restDays, cycleInfo.has_started]);
+  }, [activeMemberUsers, recitations, revisions, cycleInfo.today_date, cycleInfo.quarter_of_day, activeCycleDates, cycleDistantReviews, distantCompletions, settings, restDays, cycleInfo.has_started, checkpointData]);
 
   // Aggregate metrics (active members only)
   const totalMembersCount = activeMemberUsers.length;
@@ -389,12 +404,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           r.date <= currentWeek.endDate
       ).length;
 
-      const quarterStatus = calculateMemberRequiredQuarter(
-        m.id,
-        cycleInfo.quarter_of_day,
-        recitations
-      );
-
       const commitmentRate =
         activeDaysCount > 0
           ? Math.min(100, Math.round((weeklyRecitations.length / activeDaysCount) * 100))
@@ -404,9 +413,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       return {
         user: m,
-        requiredQuarter: quarterStatus.requiredQuarter,
-        isBehind: quarterStatus.isBehind,
-        missedQuartersCount: quarterStatus.pastMissedQuartersCount,
+        // Same checkpoint-aware delay status as today's view (quarters a live mandatory test forbids are not owed)
+        requiredQuarter: todayStatus?.requiredQuarter ?? 1,
+        isBehind: todayStatus?.isBehind ?? false,
+        missedQuartersCount: todayStatus?.missedQuartersCount ?? 0,
         missedRevisionDaysCount: todayStatus?.missedRevisionDaysCount ?? 0,
         isSeverelyBehindRecitation: todayStatus?.isSeverelyBehindRecitation ?? false,
         isSeverelyBehindRevision: todayStatus?.isSeverelyBehindRevision ?? false,
@@ -894,6 +904,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <div>
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="font-bold text-stone-900">الربع {m.requiredQuarter}</span>
+                                  {m.waitingForTest && (
+                                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold border bg-pink-50 text-pink-800 border-pink-200">
+                                      بانتظار اجتياز الاختبار الإلزامي ({m.waitingForTest.range_start} ⟵ {m.waitingForTest.range_end})
+                                    </span>
+                                  )}
                                   {m.missedQuartersCount > 0 && (
                                     <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold border ${
                                       m.isSeverelyBehindRecitation

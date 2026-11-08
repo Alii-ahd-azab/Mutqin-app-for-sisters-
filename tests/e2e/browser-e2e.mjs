@@ -33,7 +33,7 @@ const ids = {
   m1: 'u-m1', m2: 'u-m2', m3: 'u-m3', mB: 'u-mb',
   batchA: 'b-a', batchB: 'b-b', cycleA: 'c-a', cycleB: 'c-b',
 };
-function world({ userId, distant = [], rest = [], tasmia = {}, reviews = {}, completions = [], pauses = [], follows = [] }) {
+function world({ userId, distant = [], rest = [], tasmia = {}, reviews = {}, completions = [], pauses = [], follows = [], peerTests = [], attempts = [] }) {
   const p = (id, full_name, phone, role, is_master_admin = false) => ({
     id, full_name, phone, role, active: true, created_at: '2026-10-01T00:00:00Z', deactivated_at: null, is_master_admin,
   });
@@ -64,8 +64,16 @@ function world({ userId, distant = [], rest = [], tasmia = {}, reviews = {}, com
     group_rest_days: rest.map((d) => ({ id: `r-${d}`, cycle_id: ids.cycleA, rest_date: d, reason: 'يوم استدراك', created_by: ids.adminA, created_at: '2026-10-01T00:00:00Z' })),
     program_pauses: pauses.map(([from, until]) => ({ id: `p-${from}`, cycle_id: ids.cycleA, paused_on: from, resumed_on: until, created_at: '2026-10-01T00:00:00Z' })),
     daily_thoughts: [],
-    peer_tests: [],
-    peer_test_attempts: [],
+    peer_tests: peerTests.map(([id, start, end, type = 'mandatory', status = 'published']) => ({
+      id, cycle_id: ids.cycleA, title: `اختبار الأرباع (${start} - ${end})`, range_start: start, range_end: end, questions_count: 3,
+      lines_per_question: 5, max_errors: null, test_type: type, difficulty: 'any', status, visible_from: null, visible_until: null,
+      created_by: ids.adminA, created_at: '2026-10-20T00:00:00Z', updated_at: '2026-10-20T00:00:00Z', finished_at: null,
+    })),
+    peer_test_attempts: attempts.map(([testId, member, status]) => ({
+      id: `a-${testId}-${member}-${status}`, test_id: testId, candidate_id: ids[member], candidate_name_snapshot: member,
+      examiner_id: ids.m2, examiner_name_snapshot: 'مريم أحمد', status, total_errors: 0, max_errors_snapshot: null, notes: null,
+      attempt_date: '2026-10-27', created_at: '2026-10-27T08:00:00Z', completed_at: '2026-10-27T08:10:00Z',
+    })),
     distant_review_assignments: distant.map(([date, s, e, note]) => ({
       id: `d-${date}`, batch_id: ids.batchA, cycle_id: ids.cycleA, review_date: date, start_quarter: s, end_quarter: e, note: note ?? null,
       created_by_name_snapshot: 'مشرفة الدفعة أ', created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
@@ -610,6 +618,60 @@ try {
   const a2 = await nextDayState();
   record('next day, Sister A: identical: quarter 9 and the review are owed again', a2.day9 && a2.tasmia9 && a2.reviewDue && a2.overdue === 0, JSON.stringify(a2));
   record('next day: the voided records stay in her history', (await page.locator('#voided-tasmia-9').count()) === 1);
+  await context.close();
+
+  // ================================================================== MANDATORY PEER-TEST CHECKPOINT
+  // Program day 9 (20..28 Oct), live mandatory test on quarters 1 → 4. m1 recited 1..4 (blocked by the
+  // checkpoint; quarters 5..8 are not owed). m3 misses quarter 3 inside the range (a real delay: 3, 5..8).
+  const cpWorld = (userId, attempts = []) =>
+    world({
+      userId,
+      peerTests: [['pt-1', 1, 4]],
+      attempts,
+      tasmia: { m1: [1, 2, 3, 4], m2: [1, 2, 3, 4, 5, 6, 7, 8], m3: [1, 2, 4] },
+      reviews: { m1: [1, 2, 3, 4, 5, 6, 7, 8], m2: [1, 2, 3, 4, 5, 6, 7, 8], m3: [1, 2, 3, 4, 5, 6, 7, 8] },
+    });
+  ({ page, context } = await open(NOON, cpWorld(ids.m1)));
+  await openPanel(page);
+  record("checkpoint, member who finished the range: no overdue Tasmi'a notification", (await page.locator('#notification-tasmia-overdue').count()) === 0);
+  await closePanel(page);
+  record('checkpoint: no red urgent control', !(await urgent(page)));
+  record('checkpoint: no delay / exclusion warning on her dashboard', (await page.locator('#member-unified-delay-alert').count()) === 0);
+  const cpCard = await page.locator('#tasmia-card').innerText();
+  record(
+    "checkpoint: Tasmi'a card says she waits for the mandatory test (not «متأخر»)",
+    (await page.locator('#tasmia-waiting-test-badge').isVisible()) && !cpCard.includes('متأخر') && cpCard.includes('مطلوب اجتياز الاختبار الإلزامي أولاً'),
+    cpCard.slice(0, 300)
+  );
+  record('checkpoint: recitation button disabled', await page.locator('#open-recitation-modal-btn').isDisabled());
+  await shot(page, 'checkpoint-member');
+  await context.close();
+
+  ({ page, context } = await open(NOON, cpWorld(ids.m3)));
+  await openPanel(page);
+  record('checkpoint, member missing a quarter inside the range: real delay still warned (5 days: 3 and 5..8)', (await page.locator('#notification-tasmia-overdue').innerText()).includes('5 أيام'));
+  await closePanel(page);
+  record('checkpoint: that member is not blocked (she may recite quarter 3)', !(await page.locator('#open-recitation-modal-btn').isDisabled()) && (await page.locator('#tasmia-waiting-test-badge').count()) === 0);
+  await context.close();
+
+  ({ page, context } = await open(NOON, cpWorld(ids.adminA)));
+  await openPanel(page);
+  record('checkpoint, admin: serious alert only for the real delay (m3), none for the blocked member (m1)', (await page.locator(`#admin-alert-${ids.m3}`).count()) === 1 && (await page.locator(`#admin-alert-${ids.m1}`).count()) === 0);
+  await closePanel(page);
+  const m1Row = page.locator('tr', { hasText: 'عائشة محمد' }).first();
+  const m1RowText = await m1Row.innerText();
+  record('checkpoint, admin dashboard: blocked member shows «بانتظار اجتياز الاختبار الإلزامي», not «مؤهل للإقصاء»', m1RowText.includes('بانتظار اجتياز الاختبار الإلزامي (1 ⟵ 4)') && !m1RowText.includes('مؤهل للإقصاء') && !m1RowText.includes('أرباع فائتة'), m1RowText);
+  const m3RowText = await page.locator('tr', { hasText: 'خديجة علي' }).first().innerText();
+  record('checkpoint, admin dashboard: real delay keeps «مؤهل للإقصاء» (5 أرباع فائتة)', m3RowText.includes('مؤهل للإقصاء') && m3RowText.includes('5 أرباع فائتة'), m3RowText);
+  await shot(page, 'checkpoint-admin');
+  await context.close();
+
+  // After she passes, the checkpoint is lifted: quarters 5..8 are owed again (real, she may recite them).
+  ({ page, context } = await open(NOON, cpWorld(ids.m1, [['pt-1', 'm1', 'passed']])));
+  await openPanel(page);
+  record('checkpoint lifted after a pass: the later quarters are owed again (4 days)', (await page.locator('#notification-tasmia-overdue').innerText()).includes('4 أيام'));
+  await closePanel(page);
+  record('after a pass: not blocked any more', !(await page.locator('#open-recitation-modal-btn').isDisabled()));
   await context.close();
 
   // Members cannot manage distant reviews.

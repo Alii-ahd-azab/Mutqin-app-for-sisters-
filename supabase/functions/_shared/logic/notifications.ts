@@ -82,7 +82,7 @@ export interface MemberNotificationInput {
   isCompleted: boolean;
   isRestDay: boolean;
   restDayNote?: string;
-  /** calculateMemberRequiredQuarter: past missed quarters (one per program day) and the next one owed. */
+  /** Past missed quarters (one per program day; quarters a live mandatory test forbids are not owed) and the next one. */
   tasmia: { pastMissedCount: number; requiredQuarter: number };
   /** calculateMemberRevisionStatus: past program days with no review (oldest first). */
   revision: { pastMissedDates: string[] };

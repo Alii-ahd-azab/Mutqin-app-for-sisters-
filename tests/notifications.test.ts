@@ -573,6 +573,7 @@ test('other batches (loaded rows): program-day review identity follows the calen
     members: [member('m', 'عضوة', '010')],
     tasmia: [1, 2, 3].map((q) => ({ user_id: 'm', quarter_number: q })),
     reviews: [1, 2, 3].map((d) => ({ user_id: 'm', program_day: d, confirmed_at: '2026-10-23T08:00:00Z' })),
+    checkpoint: { tests: [], passedAttempts: [] },
   };
   const r = computeBatchDelays(program, '2026-10-24');
   assert.deepEqual(r.activeDates, ['2026-10-20', '2026-10-21', '2026-10-23', '2026-10-24']);

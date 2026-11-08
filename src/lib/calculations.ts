@@ -7,3 +7,5 @@ export * from '../../supabase/functions/_shared/logic/programState.ts';
 export * from '../../supabase/functions/_shared/logic/programDate.ts';
 // Delay status of a whole batch (admin alerts and the peer-tests Edge Function).
 export * from '../../supabase/functions/_shared/logic/batchDelays.ts';
+// The mandatory peer-test checkpoint (quarters it forbids are never overdue).
+export * from '../../supabase/functions/_shared/logic/mandatoryCheckpoint.ts';

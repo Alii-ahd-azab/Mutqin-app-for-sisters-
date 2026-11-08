@@ -17,6 +17,7 @@ import { programDate } from '../_shared/logic/programDate.ts';
 import { estimateRangeLines, generateTestQuestions, type TestQuestion } from '../_shared/peer-tests/testGenerator.ts';
 import {
   evaluateCandidate,
+  isBlockedByMandatoryTest,
   isPeerTestLive,
   nextTasmiaQuarter,
   type PeerTestRow,
@@ -478,10 +479,14 @@ Deno.serve(async (req) => {
       const { test, cycle } = await loadTest(admin, body.test_id);
       requireManager(caller, cycle.batch_id);
       const [progress, passed] = await Promise.all([loadBatchProgress(admin, cycle), passedCandidateIds(admin, test.id)]);
-      const blocked = progress.members.filter(
-        (m) =>
-          !passed.has(m.id) &&
-          nextTasmiaQuarter(progress.delayById.get(m.id)!, progress.quarterOfDay) > test.range_end
+      // Same checkpoint rule as the database guard; "live" is judged as if the test were shown now.
+      const asLive = { ...test, status: 'published' as const, visible_from: null, visible_until: null };
+      const blocked = progress.members.filter((m) =>
+        isBlockedByMandatoryTest({
+          test: asLive,
+          hasPassed: passed.has(m.id),
+          nextQuarter: nextTasmiaQuarter(progress.delayById.get(m.id)!, progress.quarterOfDay),
+        })
       );
       return json({
         blocked_count: test.test_type === 'mandatory' ? blocked.length : 0,
