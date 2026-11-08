@@ -1,11 +1,13 @@
 // Delay status of every active member of one batch's ACTIVE cycle on a program date, with the SAME
-// shared code as the dashboards (calculateCycleInfo, getActiveCycleDates, computeMemberDelayStatus).
+// shared code as the dashboards (calculateCycleInfo, getActiveCycleDates, computeMemberDelayStatus,
+// and the mandatory peer-test checkpoint).
 // Used by the peer-tests Edge Function (service role) and by the admins' serious alerts in the web
 // app (the user's own session: RLS returns only batches she manages, so another batch yields no
 // rows and no alert). Pure TypeScript (bundled by Vite and Deno); the database client is passed in.
 
 import { calculateCycleInfo, getActiveCycleDates, joinedOnDateFromTimestamp } from './calculations.ts';
 import { computeMemberDelayStatus, type MemberDelayStatus } from './memberDelayStatus.ts';
+import { memberCheckpoint, type BatchCheckpointData, type CheckpointTest } from './mandatoryCheckpoint.ts';
 import { buildProgramSettings, revisionDateForProgramDay } from './programState.ts';
 import type { CycleInfo, GroupSettings, RestDay } from './programTypes.ts';
 
@@ -31,6 +33,8 @@ export interface BatchProgram {
   members: BatchProgramMember[];
   tasmia: { user_id: string; quarter_number: number }[];
   reviews: { user_id: string; program_day: number; confirmed_at: string }[];
+  /** The cycle's peer tests and passed attempts: the mandatory checkpoint (mandatoryCheckpoint.ts). */
+  checkpoint: BatchCheckpointData;
 }
 
 export interface BatchDelays {
@@ -72,14 +76,34 @@ export async function loadBatchProgram(db: Db, cycle: BatchProgramCycle): Promis
     if (r.error) throw new Error(r.error.message);
   }
 
-  const [tasmia, reviews] = await Promise.all([
+  const [tasmia, reviews, tests] = await Promise.all([
     fetchAll<{ user_id: string; quarter_number: number }>((from, to) =>
       db.from('tasmia_submissions').select('user_id, quarter_number').eq('cycle_id', cycle.id).order('id').range(from, to)
     ),
     fetchAll<{ user_id: string; program_day: number; confirmed_at: string }>((from, to) =>
       db.from('review_confirmations').select('user_id, program_day, confirmed_at').eq('cycle_id', cycle.id).order('id').range(from, to)
     ),
+    fetchAll<CheckpointTest>((from, to) =>
+      db
+        .from('peer_tests')
+        .select('id, test_type, status, visible_from, visible_until, range_start, range_end')
+        .eq('cycle_id', cycle.id)
+        .order('id')
+        .range(from, to)
+    ),
   ]);
+  const passedAttempts =
+    tests.length === 0
+      ? []
+      : await fetchAll<{ test_id: string; candidate_id: string }>((from, to) =>
+          db
+            .from('peer_test_attempts')
+            .select('test_id, candidate_id')
+            .in('test_id', tests.map((t) => t.id))
+            .eq('status', 'passed')
+            .order('id')
+            .range(from, to)
+        );
 
   const settings = buildProgramSettings(
     cycle,
@@ -105,7 +129,7 @@ export async function loadBatchProgram(db: Db, cycle: BatchProgramCycle): Promis
     }
   }
 
-  return { cycle, settings, restDays, members, tasmia, reviews };
+  return { cycle, settings, restDays, members, tasmia, reviews, checkpoint: { tests, passedAttempts } };
 }
 
 export function computeBatchDelays(program: BatchProgram, today: string): BatchDelays {
@@ -122,7 +146,7 @@ export function computeBatchDelays(program: BatchProgram, today: string): BatchD
     cycleInfo,
     activeDates,
     members: program.members,
-    delayById: computeMembersDelays(program.members, cycleInfo, activeDates, recitations, revisions, today),
+    delayById: computeMembersDelays(program.members, cycleInfo, activeDates, recitations, revisions, today, program.checkpoint),
   };
 }
 
@@ -133,7 +157,9 @@ export function computeMembersDelays(
   activeDates: string[],
   recitations: { member_id?: string; reciter_id?: string; quarter_number: number }[],
   revisions: { member_id: string; date: string }[],
-  today: string
+  today: string,
+  /** The cycle's peer tests and passed attempts; omit only when the cycle has no tests. */
+  checkpoint?: BatchCheckpointData | null
 ): Map<string, MemberDelayStatus> {
   const delayById = new Map<string, MemberDelayStatus>();
   for (const m of members) {
@@ -147,6 +173,7 @@ export function computeMembersDelays(
         revisions,
         todayDate: today,
         joinedOnDate: joinedOnDateFromTimestamp(m.joined_at),
+        checkpoint: memberCheckpoint(checkpoint, m.id),
       })
     );
   }

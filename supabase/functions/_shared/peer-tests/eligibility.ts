@@ -5,8 +5,15 @@
 //     never prevents her from taking a test;
 //   * an EXAMINER only needs to be an active member of the test's batch —
 //     being «مؤهلة للإقصاء» does NOT prevent her from examining others.
+// And:
+//   * the mandatory checkpoint (mandatoryCheckpoint.ts) is applied INSIDE the delay status: quarters
+//     a live mandatory test forbids her to recite are never her overdue Tasmi'a, so completing the
+//     range always leads to the test, never to a rejection that keeps her out of it.
 
 import type { MemberDelayStatus } from '../logic/memberDelayStatus.ts';
+import { nextQuarterToRecite } from '../logic/mandatoryCheckpoint.ts';
+
+export { isBlockedByMandatoryTest, isPeerTestLive } from '../logic/mandatoryCheckpoint.ts';
 
 export interface PeerTestRow {
   id: string;
@@ -24,21 +31,10 @@ export interface PeerTestRow {
   visible_until: string | null;
 }
 
-/** Published and inside its show window (same rule as the database). */
-export function isPeerTestLive(
-  test: Pick<PeerTestRow, 'status' | 'visible_from' | 'visible_until'>,
-  now: Date = new Date()
-): boolean {
-  if (test.status !== 'published') return false;
-  const t = now.getTime();
-  if (test.visible_from && Date.parse(test.visible_from) > t) return false;
-  if (test.visible_until && Date.parse(test.visible_until) <= t) return false;
-  return true;
-}
-
 /**
  * Arabic reason when overdue Tasmi'a blocks a candidate, otherwise null.
- * Overdue self-revision is deliberately not a reason.
+ * Overdue self-revision is deliberately not a reason. `delay` must come from computeMemberDelayStatus
+ * WITH the checkpoint (computeBatchDelays passes it), so checkpoint-forbidden quarters never count.
  */
 export function tasmiaDelayReason(delay: MemberDelayStatus): string | null {
   return delay.isSeverelyBehindRecitation
@@ -104,5 +100,5 @@ export function evaluateCandidate(input: {
  * or tomorrow's quarter when she is fully caught up.
  */
 export function nextTasmiaQuarter(delay: MemberDelayStatus, quarterOfDay: number): number {
-  return delay.allCompletedUpToToday ? quarterOfDay + 1 : delay.requiredQuarter;
+  return nextQuarterToRecite(delay, quarterOfDay);
 }

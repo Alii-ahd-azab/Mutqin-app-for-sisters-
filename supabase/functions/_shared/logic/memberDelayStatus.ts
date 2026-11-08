@@ -9,6 +9,7 @@ import {
   calculateMemberRevisionStatus,
 } from './calculations.ts';
 import type { RevisionLog } from './programTypes.ts';
+import { applyMandatoryCheckpoint, type CheckpointTest, type MemberCheckpointInput } from './mandatoryCheckpoint.ts';
 
 /** Missed PAST items (today excluded) that make a member severely behind. */
 export const SEVERE_DELAY_THRESHOLD = 3;
@@ -26,6 +27,10 @@ export interface MemberDelayStatus {
   /** «مؤهلة للإقصاء»: severely behind in Tasmi'a, revision, or both. */
   isSeverelyBehind: boolean;
   severeReasons: ('recitation' | 'revision')[];
+  /** The live mandatory test that stops her next quarter (mandatoryCheckpoint.ts), or null. */
+  blockingMandatoryTest: CheckpointTest | null;
+  /** Quarters after that test's range: not owed while it blocks her (never part of the counts above). */
+  checkpointExcusedQuarters: number[];
 }
 
 export interface MemberDelayInput {
@@ -41,6 +46,8 @@ export interface MemberDelayInput {
   todayDate: string;
   /** Join date in her current batch: revision days before it are not owed. */
   joinedOnDate?: string;
+  /** The cycle's peer tests and the ones she passed: quarters a live mandatory test forbids are not owed. */
+  checkpoint?: MemberCheckpointInput | null;
 }
 
 export function computeMemberDelayStatus(
@@ -60,7 +67,9 @@ export function computeMemberDelayStatus(
     input.joinedOnDate
   );
 
-  const missedQuartersCount = quarterStatus.pastMissedQuartersCount;
+  const gate = applyMandatoryCheckpoint(quarterStatus, input.quarterOfDay, input.checkpoint);
+  const missedQuarters = gate.owedPastMissedQuarters;
+  const missedQuartersCount = missedQuarters.length;
   const missedRevisionDaysCount = revStatus.pastMissedRevisionDaysCount;
   const isSeverelyBehindRecitation = missedQuartersCount >= SEVERE_DELAY_THRESHOLD;
   const isSeverelyBehindRevision = missedRevisionDaysCount >= SEVERE_DELAY_THRESHOLD;
@@ -71,9 +80,10 @@ export function computeMemberDelayStatus(
 
   return {
     requiredQuarter: quarterStatus.requiredQuarter,
-    isBehind: quarterStatus.isBehind,
+    // Behind = she owes a past quarter (quarters the checkpoint forbids are not owed).
+    isBehind: missedQuartersCount > 0,
     allCompletedUpToToday: quarterStatus.allCompletedUpToToday,
-    missedQuarters: quarterStatus.pastMissedQuarters,
+    missedQuarters,
     missedQuartersCount,
     missedRevisionDaysCount,
     missedRevisionDates: revStatus.pastMissedDates,
@@ -81,5 +91,7 @@ export function computeMemberDelayStatus(
     isSeverelyBehindRevision,
     isSeverelyBehind: isSeverelyBehindRecitation || isSeverelyBehindRevision,
     severeReasons,
+    blockingMandatoryTest: gate.blockingTest,
+    checkpointExcusedQuarters: gate.checkpointExcusedQuarters,
   };
 }
