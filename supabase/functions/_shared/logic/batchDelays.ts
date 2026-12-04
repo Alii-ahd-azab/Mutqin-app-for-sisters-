@@ -8,7 +8,8 @@
 import { calculateCycleInfo, getActiveCycleDates, joinedOnDateFromTimestamp } from './calculations.ts';
 import { computeMemberDelayStatus, type MemberDelayStatus } from './memberDelayStatus.ts';
 import { memberCheckpoint, type BatchCheckpointData, type CheckpointTest } from './mandatoryCheckpoint.ts';
-import { buildProgramSettings, revisionDateForProgramDay } from './programState.ts';
+import { buildProgramSettings, mapTrackSegments, revisionDateForProgramDay, TRACK_SEGMENT_COLUMNS, type TrackSegmentRow } from './programState.ts';
+import { programPlanOf, type ProgramPlan } from './programPlan.ts';
 import type { CycleInfo, GroupSettings, RestDay } from './programTypes.ts';
 
 export interface BatchProgramCycle {
@@ -29,9 +30,9 @@ export interface BatchProgram {
   cycle: BatchProgramCycle;
   settings: GroupSettings;
   restDays: RestDay[];
-  /** Active members of the batch (membership role 'member'). */
+  /** Active members of the batch (membership role 'member'), plus any explicitly requested ones. */
   members: BatchProgramMember[];
-  tasmia: { user_id: string; quarter_number: number }[];
+  tasmia: { user_id: string; quarter_number: number | null; program_day?: number | null; start_seq?: number | null; end_seq?: number | null; submitted_at?: string }[];
   reviews: { user_id: string; program_day: number; confirmed_at: string }[];
   /** The cycle's peer tests and passed attempts: the mandatory checkpoint (mandatoryCheckpoint.ts). */
   checkpoint: BatchCheckpointData;
@@ -39,6 +40,7 @@ export interface BatchProgram {
 
 export interface BatchDelays {
   cycleInfo: CycleInfo;
+  plan: ProgramPlan;
   activeDates: string[];
   members: BatchProgramMember[];
   delayById: Map<string, MemberDelayStatus>;
@@ -61,8 +63,14 @@ async function fetchAll<T>(build: (from: number, to: number) => PromiseLike<{ da
 }
 
 /** Everything the delay status of one cycle's members needs. */
-export async function loadBatchProgram(db: Db, cycle: BatchProgramCycle): Promise<BatchProgram> {
-  const [pausesRes, restRes, distantRes, membershipsRes] = await Promise.all([
+export async function loadBatchProgram(
+  db: Db,
+  cycle: BatchProgramCycle,
+  /** Members to include even when inactive (a restore computes her debt before reactivating her). */
+  options: { includeMemberIds?: string[] } = {}
+): Promise<BatchProgram> {
+  const include = new Set(options.includeMemberIds || []);
+  const [pausesRes, restRes, distantRes, membershipsRes, segmentsRes] = await Promise.all([
     db.from('program_pauses').select('paused_on, resumed_on').eq('cycle_id', cycle.id),
     db.from('group_rest_days').select('id, rest_date, reason, created_at').eq('cycle_id', cycle.id),
     db.from('distant_review_assignments').select('review_date').eq('cycle_id', cycle.id),
@@ -71,14 +79,20 @@ export async function loadBatchProgram(db: Db, cycle: BatchProgramCycle): Promis
       .select('user_id, joined_at, profile:profiles!batch_memberships_user_id_fkey(id, full_name, phone, role, active)')
       .eq('batch_id', cycle.batch_id)
       .eq('membership_role', 'member'),
+    db.from('program_track_segments').select(TRACK_SEGMENT_COLUMNS).eq('cycle_id', cycle.id),
   ]);
-  for (const r of [pausesRes, restRes, distantRes, membershipsRes]) {
+  for (const r of [pausesRes, restRes, distantRes, membershipsRes, segmentsRes]) {
     if (r.error) throw new Error(r.error.message);
   }
 
   const [tasmia, reviews, tests] = await Promise.all([
-    fetchAll<{ user_id: string; quarter_number: number }>((from, to) =>
-      db.from('tasmia_submissions').select('user_id, quarter_number').eq('cycle_id', cycle.id).order('id').range(from, to)
+    fetchAll<BatchProgram['tasmia'][number]>((from, to) =>
+      db
+        .from('tasmia_submissions')
+        .select('user_id, quarter_number, program_day, start_seq, end_seq, submitted_at')
+        .eq('cycle_id', cycle.id)
+        .order('id')
+        .range(from, to)
     ),
     fetchAll<{ user_id: string; program_day: number; confirmed_at: string }>((from, to) =>
       db.from('review_confirmations').select('user_id, program_day, confirmed_at').eq('cycle_id', cycle.id).order('id').range(from, to)
@@ -108,7 +122,8 @@ export async function loadBatchProgram(db: Db, cycle: BatchProgramCycle): Promis
   const settings = buildProgramSettings(
     cycle,
     pausesRes.data || [],
-    ((distantRes.data || []) as { review_date: string }[]).map((r) => r.review_date)
+    ((distantRes.data || []) as { review_date: string }[]).map((r) => r.review_date),
+    mapTrackSegments((segmentsRes.data || []) as TrackSegmentRow[])
   );
   const restDays: RestDay[] = ((restRes.data || []) as { id: string; rest_date: string; reason: string | null; created_at: string }[]).map((r) => ({
     id: r.id,
@@ -124,7 +139,7 @@ export async function loadBatchProgram(db: Db, cycle: BatchProgramCycle): Promis
     joined_at: string;
     profile: { id: string; full_name: string; phone: string; role: string; active: boolean } | null;
   }[]) {
-    if (row.profile && row.profile.role === 'member' && row.profile.active) {
+    if (row.profile && row.profile.role === 'member' && (row.profile.active || include.has(row.profile.id))) {
       members.push({ id: row.profile.id, name: row.profile.full_name, phone: row.profile.phone, joined_at: row.joined_at });
     }
   }
@@ -134,9 +149,10 @@ export async function loadBatchProgram(db: Db, cycle: BatchProgramCycle): Promis
 
 export function computeBatchDelays(program: BatchProgram, today: string): BatchDelays {
   const cycleInfo = calculateCycleInfo(program.settings, program.restDays, today);
+  const plan = programPlanOf(program.settings);
   const activeDates = getActiveCycleDates(program.cycle.starts_on, today, program.restDays, program.settings);
 
-  const recitations = program.tasmia.map((r) => ({ member_id: r.user_id, quarter_number: r.quarter_number }));
+  const recitations = program.tasmia.map((r) => ({ member_id: r.user_id, quarter_number: r.quarter_number, program_day: r.program_day }));
   const revisions = program.reviews.map((r) => ({
     member_id: r.user_id,
     date: revisionDateForProgramDay(activeDates, r.program_day, r.confirmed_at),
@@ -144,9 +160,10 @@ export function computeBatchDelays(program: BatchProgram, today: string): BatchD
 
   return {
     cycleInfo,
+    plan,
     activeDates,
     members: program.members,
-    delayById: computeMembersDelays(program.members, cycleInfo, activeDates, recitations, revisions, today, program.checkpoint),
+    delayById: computeMembersDelays(program.members, cycleInfo, activeDates, recitations, revisions, today, program.checkpoint, plan),
   };
 }
 
@@ -155,11 +172,13 @@ export function computeMembersDelays(
   members: { id: string; joined_at?: string }[],
   cycleInfo: CycleInfo,
   activeDates: string[],
-  recitations: { member_id?: string; reciter_id?: string; quarter_number: number }[],
+  recitations: { member_id?: string; reciter_id?: string; quarter_number?: number | null; program_day?: number | null }[],
   revisions: { member_id: string; date: string }[],
   today: string,
   /** The cycle's peer tests and passed attempts; omit only when the cycle has no tests. */
-  checkpoint?: BatchCheckpointData | null
+  checkpoint?: BatchCheckpointData | null,
+  /** The cycle's program plan; default: the legacy plan. */
+  plan?: ProgramPlan | null
 ): Map<string, MemberDelayStatus> {
   const delayById = new Map<string, MemberDelayStatus>();
   for (const m of members) {
@@ -174,6 +193,7 @@ export function computeMembersDelays(
         todayDate: today,
         joinedOnDate: joinedOnDateFromTimestamp(m.joined_at),
         checkpoint: memberCheckpoint(checkpoint, m.id),
+        plan,
       })
     );
   }

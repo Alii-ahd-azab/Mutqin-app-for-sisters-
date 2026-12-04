@@ -10,6 +10,7 @@ import {
 } from './calculations.ts';
 import type { RevisionLog } from './programTypes.ts';
 import { applyMandatoryCheckpoint, type CheckpointTest, type MemberCheckpointInput } from './mandatoryCheckpoint.ts';
+import type { ProgramPlan } from './programPlan.ts';
 
 /** Missed PAST items (today excluded) that make a member severely behind. */
 export const SEVERE_DELAY_THRESHOLD = 3;
@@ -40,7 +41,8 @@ export interface MemberDelayInput {
   recitations: {
     member_id?: string;
     reciter_id?: string;
-    quarter_number: number;
+    quarter_number?: number | null;
+    program_day?: number | null;
   }[];
   revisions: Pick<RevisionLog, 'member_id' | 'date'>[];
   todayDate: string;
@@ -48,6 +50,8 @@ export interface MemberDelayInput {
   joinedOnDate?: string;
   /** The cycle's peer tests and the ones she passed: quarters a live mandatory test forbids are not owed. */
   checkpoint?: MemberCheckpointInput | null;
+  /** The cycle's program plan (positions of each day's obligation); default: the legacy plan. */
+  plan?: ProgramPlan | null;
 }
 
 export function computeMemberDelayStatus(
@@ -67,7 +71,7 @@ export function computeMemberDelayStatus(
     input.joinedOnDate
   );
 
-  const gate = applyMandatoryCheckpoint(quarterStatus, input.quarterOfDay, input.checkpoint);
+  const gate = applyMandatoryCheckpoint(quarterStatus, input.quarterOfDay, input.checkpoint, input.plan?.tasmiaStartSeq);
   const missedQuarters = gate.owedPastMissedQuarters;
   const missedQuartersCount = missedQuarters.length;
   const missedRevisionDaysCount = revStatus.pastMissedRevisionDaysCount;

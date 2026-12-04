@@ -12,6 +12,8 @@
 
 import type { MemberDelayStatus } from '../logic/memberDelayStatus.ts';
 import { nextQuarterToRecite } from '../logic/mandatoryCheckpoint.ts';
+import { mergeRanges, quarterEndSeq, quarterStartSeq, rangesCover, legacyQuarterRange } from '../logic/quranPositions.ts';
+import { missedTasmiaLabel } from '../logic/obligationLabels.ts';
 
 export { isBlockedByMandatoryTest, isPeerTestLive } from '../logic/mandatoryCheckpoint.ts';
 
@@ -36,20 +38,38 @@ export interface PeerTestRow {
  * Overdue self-revision is deliberately not a reason. `delay` must come from computeMemberDelayStatus
  * WITH the checkpoint (computeBatchDelays passes it), so checkpoint-forbidden quarters never count.
  */
-export function tasmiaDelayReason(delay: MemberDelayStatus): string | null {
+export function tasmiaDelayReason(delay: MemberDelayStatus, legacyQuarters = true): string | null {
   return delay.isSeverelyBehindRecitation
-    ? `مؤهلة للإقصاء بسبب تأخر التسميع (${delay.missedQuartersCount} أرباع فائتة)`
+    ? `مؤهلة للإقصاء بسبب تأخر التسميع (${missedTasmiaLabel(delay.missedQuartersCount, legacyQuarters)})`
     : null;
 }
 
-/** Quarters of the test range the member has not recited yet. */
+/** Her recited Qur'an: the union of her Tasmi'a ranges (a Set of quarters = legacy rows). */
+export type TasmiaCoverage = Set<number> | readonly (readonly [number, number])[];
+
+function coverageRanges(c: TasmiaCoverage): [number, number][] {
+  return mergeRanges(c instanceof Set ? [...c].map(legacyQuarterRange) : c);
+}
+
+/** Canonical range of one Tasmi'a row: its stored range, or (legacy rows) its quarter. */
+export function tasmiaRowRange(r: { quarter_number?: number | null; start_seq?: number | null; end_seq?: number | null }): [number, number] | null {
+  if (r.start_seq != null && r.end_seq != null) return [r.start_seq, r.end_seq];
+  return r.quarter_number ? legacyQuarterRange(r.quarter_number) : null;
+}
+
+/**
+ * Quarters of the test range the member has not entirely recited yet (canonical coverage: a page that
+ * crosses a quarter boundary covers its part of both quarters). Same rule as the database's
+ * app_private.tasmia_covers_quarters, which peer_test_start_attempt enforces.
+ */
 export function missingRangeQuarters(
   test: Pick<PeerTestRow, 'range_start' | 'range_end'>,
-  completedQuarters: Set<number>
+  coverage: TasmiaCoverage
 ): number[] {
+  const merged = coverageRanges(coverage);
   const missing: number[] = [];
   for (let q = test.range_start; q <= test.range_end; q++) {
-    if (!completedQuarters.has(q)) missing.push(q);
+    if (!rangesCover(merged, quarterStartSeq(q), quarterEndSeq(q))) missing.push(q);
   }
   return missing;
 }
@@ -64,9 +84,12 @@ export interface CandidateEvaluation {
 
 export function evaluateCandidate(input: {
   test: Pick<PeerTestRow, 'range_start' | 'range_end'>;
-  completedQuarters: Set<number>;
+  /** Her recited Qur'an: canonical ranges, or (legacy) the set of recited quarters. */
+  completedQuarters: TasmiaCoverage;
   hasPassed: boolean;
   delay: MemberDelayStatus;
+  /** The cycle's plan is the legacy one (a day = a quarter): legacy wording of the delay. */
+  legacyQuarters?: boolean;
 }): CandidateEvaluation {
   const reasons: string[] = [];
 
@@ -81,7 +104,7 @@ export function evaluateCandidate(input: {
     );
   }
 
-  const tasmiaDelay = tasmiaDelayReason(input.delay);
+  const tasmiaDelay = tasmiaDelayReason(input.delay, input.legacyQuarters !== false);
   if (tasmiaDelay) {
     reasons.push(tasmiaDelay);
   }

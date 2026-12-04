@@ -9,7 +9,15 @@ import type {
   DistantReviewAssignment,
   DistantReviewCompletion,
   VoidedDailyRecord,
+  Obligation,
+  TrackSegment,
+  QuranUnit,
 } from '../supabase/functions/_shared/logic/programTypes.ts';
+import type {
+  EliminationCheckRow,
+  EliminationConfig,
+  MemberStatusEventRow,
+} from '../supabase/functions/_shared/logic/autoElimination.ts';
 
 // Core program types live in the shared folder so the Edge Functions use the same definitions.
 export type {
@@ -23,7 +31,32 @@ export type {
   DistantReviewAssignment,
   DistantReviewCompletion,
   VoidedDailyRecord,
+  Obligation,
+  TrackSegment,
+  QuranUnit,
+  EliminationCheckRow,
+  EliminationConfig,
+  MemberStatusEventRow,
 };
+
+// One row of the admins' member directory (all batches the caller may see; RLS decides).
+export interface DirectoryMember {
+  user: User;
+  batchId: string;
+  batchName: string;
+  joinedAt: string;
+}
+
+// What an admin saves for one track of the daily amounts.
+export interface ProgramSettingsInput {
+  batch_id: string;
+  track: 'tasmia' | 'revision';
+  mode?: 'trailing' | 'chunked';
+  unit: QuranUnit;
+  quantity: number;
+  repetitions?: number | null;
+  start_seq?: number | null;
+}
 
 // «المراجعة البعيدة»: what an admin submits for one day (the TO quarter is the stopping boundary).
 export interface DistantReviewInput {
@@ -67,6 +100,7 @@ export interface AdminAccountUpdate {
   password?: string;
   role?: UserRole; // changing member <-> admin is rejected by the server
   is_active?: boolean; // false = exclude, true = reactivate
+  reason?: string; // members: recorded with the elimination / restoration event
   is_master_admin?: boolean; // master admins only
   batch_ids?: string[]; // batch-admin assignments, master admins only
 }
@@ -119,6 +153,11 @@ export interface BatchBootstrap {
   distantCompletions: DistantReviewCompletion[];
   // Normal submissions of a cancelled program day (see VoidedDailyRecord), visible through RLS
   voidedRecords: VoidedDailyRecord[];
+  // Automatic initial elimination: the rule's settings, each visible member's latest daily check
+  // (her allowance) and the elimination / restoration history (RLS: own / managed batches).
+  autoEliminationConfig: EliminationConfig | null;
+  eliminationChecks: EliminationCheckRow[];
+  statusEvents: MemberStatusEventRow[];
 }
 
 // ============ PEER TESTING (اختبار الزملاء) ============

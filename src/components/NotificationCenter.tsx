@@ -52,6 +52,7 @@ const TONES: Record<NotificationTone, { box: string; title: string; icon: React.
 };
 
 const KIND_LABEL: Record<string, string> = {
+  'auto-elimination-risk': 'اقتراب الإقصاء التلقائي',
   'tasmia-overdue': 'تسميع متأخر',
   'revision-overdue': 'مراجعة متأخرة',
   'distant-overdue': 'مراجعة بعيدة متأخرة',

@@ -14,6 +14,18 @@
 // Not excused: a missing quarter inside the range (she may recite it, so she is not blocked and her
 // whole delay counts), a test that is hidden/finished/outside its window, a recommended test, or any
 // delay after she has passed.
+//
+// Daily-amount settings: tests stay quarter-defined, but the comparison is by Qur'an POSITION. An
+// obligation (program day) is beyond the test when its range STARTS at or after the range's end
+// (the first ayah after quarter range_end). A page that contains the range end is therefore allowed
+// (blocking it would make the range impossible to finish). In the legacy plan day q starts at quarter
+// q, so this is exactly the old `q > range_end`. Same condition as the database guard.
+
+import { END_SEQ, quarterEndSeq, quarterStartSeq } from './quranPositions.ts';
+
+/** Start position of a program day's Tasmi'a obligation (END_SEQ when none). Legacy: quarter = day. */
+export type StartSeqOfDay = (day: number) => number;
+export const legacyStartSeqOfDay: StartSeqOfDay = (day) => (day >= 1 && day <= 240 ? quarterStartSeq(day) : END_SEQ);
 
 export interface CheckpointTest {
   id: string;
@@ -51,12 +63,15 @@ export function isBlockedByMandatoryTest(input: {
   hasPassed: boolean;
   nextQuarter: number;
   now?: Date;
+  /** Plan of the cycle (default: the legacy plan, quarter = day). */
+  startSeqOfDay?: StartSeqOfDay;
 }): boolean {
+  const startOf = input.startSeqOfDay || legacyStartSeqOfDay;
   return (
     input.test.test_type === 'mandatory' &&
     isPeerTestLive(input.test, input.now) &&
     !input.hasPassed &&
-    input.nextQuarter > input.test.range_end
+    startOf(input.nextQuarter) >= quarterEndSeq(input.test.range_end)
   );
 }
 
@@ -86,13 +101,14 @@ export function memberCheckpoint(data: BatchCheckpointData | null | undefined, m
 /** The live mandatory test that stops her next quarter (the lowest range end, as in the database), or null. */
 export function blockingMandatoryTest(
   checkpoint: MemberCheckpointInput | null | undefined,
-  nextQuarter: number
+  nextQuarter: number,
+  startSeqOfDay?: StartSeqOfDay
 ): CheckpointTest | null {
   if (!checkpoint) return null;
   let found: CheckpointTest | null = null;
   for (const test of checkpoint.tests) {
     if (
-      isBlockedByMandatoryTest({ test, hasPassed: checkpoint.passedTestIds.has(test.id), nextQuarter, now: checkpoint.now }) &&
+      isBlockedByMandatoryTest({ test, hasPassed: checkpoint.passedTestIds.has(test.id), nextQuarter, now: checkpoint.now, startSeqOfDay }) &&
       (!found || test.range_end < found.range_end)
     ) {
       found = test;
@@ -117,15 +133,19 @@ export interface CheckpointedQuarters {
 export function applyMandatoryCheckpoint(
   status: { allCompletedUpToToday: boolean; requiredQuarter: number; pastMissedQuarters: number[] },
   quarterOfDay: number,
-  checkpoint: MemberCheckpointInput | null | undefined
+  checkpoint: MemberCheckpointInput | null | undefined,
+  /** The cycle's plan (programPlan.ts `tasmiaStartSeq`); default: the legacy plan. */
+  startSeqOfDay?: StartSeqOfDay
 ): CheckpointedQuarters {
-  const blockingTest = blockingMandatoryTest(checkpoint, nextQuarterToRecite(status, quarterOfDay));
+  const startOf = startSeqOfDay || legacyStartSeqOfDay;
+  const blockingTest = blockingMandatoryTest(checkpoint, nextQuarterToRecite(status, quarterOfDay), startOf);
   if (!blockingTest) {
     return { blockingTest: null, owedPastMissedQuarters: status.pastMissedQuarters, checkpointExcusedQuarters: [] };
   }
+  const rangeEnd = quarterEndSeq(blockingTest.range_end);
   return {
     blockingTest,
-    owedPastMissedQuarters: status.pastMissedQuarters.filter((q) => q <= blockingTest.range_end),
-    checkpointExcusedQuarters: status.pastMissedQuarters.filter((q) => q > blockingTest.range_end),
+    owedPastMissedQuarters: status.pastMissedQuarters.filter((q) => startOf(q) < rangeEnd),
+    checkpointExcusedQuarters: status.pastMissedQuarters.filter((q) => startOf(q) >= rangeEnd),
   };
 }

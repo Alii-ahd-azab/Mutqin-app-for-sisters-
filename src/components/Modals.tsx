@@ -1,22 +1,34 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { User, CycleInfo, RecitationLog } from '../types';
-import { getQuarterInfo, getQuarterBounds, getRangeBounds } from '../data/quranData';
-import { calculateMemberRequiredQuarter } from '../lib/calculations';
+import { User, CycleInfo, RecitationLog, Obligation } from '../types';
+import {
+  ayahOfSeq,
+  arabicAmount,
+  obligationTitle,
+  rangeBounds,
+  rangeUnitCount,
+  repetitionLabel,
+  quarterOfSeq,
+  legacyQuarterRange,
+} from '../lib/calculations';
 import { X, CheckCircle, BookMarked, AlertCircle, Lock, Users, Key, Eye, EyeOff } from 'lucide-react';
 
 interface RecitationModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSubmit: (payload: {
-    quarter_number: number;
+    program_day: number;
     listener_id: string;
     notes?: string;
   }) => Promise<void>;
   currentUser: User;
   members: User[]; // Active peers excluding current user and admins
   cycleInfo: CycleInfo;
-  recitations: RecitationLog[];
+  // The obligation she must recite now (oldest missing first); the database computes the same range.
+  obligation: Obligation | null;
+  isBehind: boolean;
+  // The group's obligation of today (shown when she is behind).
+  groupTodayLabel: string;
   loading: boolean;
 }
 
@@ -27,23 +39,19 @@ export const RecitationModal: React.FC<RecitationModalProps> = ({
   currentUser,
   members,
   cycleInfo,
-  recitations,
+  obligation,
+  isBehind,
+  groupTodayLabel,
   loading,
 }) => {
   const [listenerId, setListenerId] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // Calculate required quarter for the current user
-  const userQuarterStatus = calculateMemberRequiredQuarter(
-    currentUser.id,
-    cycleInfo.quarter_of_day,
-    recitations
-  );
-
-  const quarterNumber = userQuarterStatus.requiredQuarter;
-  const currentQuarterInfo = getQuarterInfo(quarterNumber);
-  const recitationBounds = getQuarterBounds(quarterNumber);
+  const title = obligation ? obligationTitle(obligation) : '';
+  const startRef = obligation ? ayahOfSeq(obligation.startSeq) : null;
+  const recitationBounds = obligation ? rangeBounds(obligation.startSeq, obligation.endSeq) : null;
+  const isQuarterUnit = obligation?.unit !== 'page';
 
   // Reset form when modal opens
   useEffect(() => {
@@ -54,7 +62,7 @@ export const RecitationModal: React.FC<RecitationModalProps> = ({
     }
   }, [isOpen]);
 
-  if (!isOpen) return null;
+  if (!isOpen || !obligation || !startRef || !recitationBounds) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -67,11 +75,11 @@ export const RecitationModal: React.FC<RecitationModalProps> = ({
 
     try {
       const payload: {
-        quarter_number: number;
+        program_day: number;
         listener_id: string;
         notes?: string;
       } = {
-        quarter_number: quarterNumber,
+        program_day: obligation.programDay,
         listener_id: listenerId,
         ...(notes.trim() ? { notes: notes.trim() } : {}),
       };
@@ -90,7 +98,7 @@ export const RecitationModal: React.FC<RecitationModalProps> = ({
           <div>
             <h2 className="text-lg font-bold text-stone-900 flex items-center gap-2">
               <BookMarked className="w-5 h-5 text-emerald-700" />
-              تسجيل تسميع ربع اليوم
+              {isQuarterUnit && obligation.quantity === 1 ? 'تسجيل تسميع ربع اليوم' : 'تسجيل تسميع ورد اليوم'}
             </h2>
             <p className="text-xs text-stone-500">
               تسجيل إتمامك لورد التسميع الخاص بك
@@ -116,28 +124,28 @@ export const RecitationModal: React.FC<RecitationModalProps> = ({
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="text-xs font-bold text-stone-700 flex items-center gap-1.5">
-                <span>الربع المطلوب تسميعه *</span>
+                <span>{isQuarterUnit && obligation.quantity === 1 ? 'الربع المطلوب تسميعه *' : 'الورد المطلوب تسميعه *'}</span>
                 <span className="inline-flex items-center gap-1 text-[11px] font-normal text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
                   <Lock className="w-3 h-3 text-emerald-600" />
                   مُحدد تلقائيًا بالترتيب
                 </span>
               </label>
-              {userQuarterStatus.isBehind && (
+              {isBehind && (
                 <span className="text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
-                  تعويض ربع سابق ({quarterNumber})
+                  تعويض ورد سابق ({title})
                 </span>
               )}
             </div>
 
-            {userQuarterStatus.isBehind && (
+            {isBehind && (
               <div className="mb-2 p-2.5 bg-amber-50/90 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
                 <div className="space-y-0.5">
                   <p className="font-bold">
-                    أنت متأخر عن ربع اليوم الحالي للمجموعة ({cycleInfo.quarter_of_day}).
+                    أنت متأخر عن ورد اليوم الحالي للمجموعة ({groupTodayLabel}).
                   </p>
                   <p className="text-[11px] text-amber-800">
-                    الربع المطلوب تسميعه لك الآن هو (الربع {quarterNumber}). بعد تسجيل هذا الربع، يمكنك فورًا تسجيل الأرباع الفائتة التالية تباعًا في نفس اليوم لتلحق بجدول المجموعة.
+                    الورد المطلوب تسميعه لك الآن هو ({title}). بعد تسجيله، يمكنك فورًا تسجيل الأوراد الفائتة التالية تباعًا في نفس اليوم لتلحق بجدول المجموعة.
                   </p>
                 </div>
               </div>
@@ -147,24 +155,25 @@ export const RecitationModal: React.FC<RecitationModalProps> = ({
               <div className="col-span-1 relative">
                 <input
                   id="quarter-number-input"
-                  type="number"
-                  value={quarterNumber}
+                  type="text"
+                  value={String(isQuarterUnit ? quarterOfSeq(obligation.startSeq) : startRef.page)}
+                  title={`يوم البرنامج ${obligation.programDay}`}
                   readOnly
                   disabled
                   className="w-full h-full px-3 py-2.5 rounded-xl border border-stone-300 bg-stone-100 text-center font-bold text-base text-stone-900 cursor-not-allowed select-none transition outline-hidden"
                 />
               </div>
               <div className="col-span-3 px-3.5 py-2.5 bg-emerald-50/70 border border-emerald-100 rounded-xl text-xs text-emerald-900 flex flex-col justify-center">
-                <span className="font-bold font-quran text-sm text-emerald-950">
-                  {currentQuarterInfo.surahName} (الجزء {currentQuarterInfo.juz})
+                <span id="recitation-obligation-title" className="font-bold text-sm text-emerald-950">
+                  {title}
                 </span>
-                <span className="text-[11px] text-emerald-800 line-clamp-1">
-                  {currentQuarterInfo.ayahText}
+                <span className="text-[11px] text-emerald-800 line-clamp-1 font-quran">
+                  {startRef.surahName} — {recitationBounds.start.ayahText}
                 </span>
               </div>
             </div>
 
-            {/* بداية ونهاية الربع (ابدأ من / توقف عند مع نص الآيات) */}
+            {/* بداية ونهاية الورد (ابدأ من / توقف عند مع نص الآيات) */}
             <div className="mt-2.5 text-xs bg-stone-50 border border-stone-200/80 rounded-xl p-3 space-y-2">
               <div className="space-y-1">
                 <div className="flex items-baseline gap-1.5 flex-wrap">
@@ -264,9 +273,8 @@ interface RevisionModalProps {
   targetDate?: string;
   targetDateLabel?: string;
   isMissedDay?: boolean;
-  reviewStart?: number;
-  reviewEnd?: number;
-  reviewCount?: number;
+  // The day's revision obligation (same range the database stores on confirmation).
+  obligation?: Obligation | null;
 }
 
 export const RevisionModal: React.FC<RevisionModalProps> = ({
@@ -278,9 +286,7 @@ export const RevisionModal: React.FC<RevisionModalProps> = ({
   targetDate,
   targetDateLabel,
   isMissedDay = false,
-  reviewStart,
-  reviewEnd,
-  reviewCount,
+  obligation,
 }) => {
   const [notes, setNotes] = useState<string>('');
   const [confirmed, setConfirmed] = useState<boolean>(true);
@@ -292,15 +298,14 @@ export const RevisionModal: React.FC<RevisionModalProps> = ({
     }
   }, [isOpen]);
 
-  if (!isOpen) return null;
+  const ob = obligation ?? cycleInfo.revision_today ?? null;
+  if (!isOpen || !ob) return null;
 
-  const actualStart = reviewStart ?? cycleInfo.review_start;
-  const actualEnd = reviewEnd ?? cycleInfo.review_end;
-  const actualCount = reviewCount ?? (actualEnd - actualStart + 1);
-
-  const startInfo = getQuarterInfo(actualStart);
-  const endInfo = getQuarterInfo(actualEnd);
-  const revisionBounds = getRangeBounds(actualStart, actualEnd);
+  const actualCount = rangeUnitCount(ob.startSeq, ob.endSeq, ob.unit);
+  const startName = ayahOfSeq(ob.startSeq).surahName;
+  const endName = ayahOfSeq(ob.endSeq - 1).surahName;
+  const revisionBounds = rangeBounds(ob.startSeq, ob.endSeq);
+  const repetition = repetitionLabel(ob);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -339,16 +344,15 @@ export const RevisionModal: React.FC<RevisionModalProps> = ({
             <div className="flex items-center justify-between text-xs text-emerald-900">
               <span>{isMissedDay ? 'الكمية المطلوبة لمراجعة هذا اليوم:' : 'الكمية المطلوبة لمراجعة اليوم:'}</span>
               <span className="font-bold text-emerald-950">
-                {actualCount} {actualCount === 1 ? 'ربع واحد' : 'أرباع'}
+                {arabicAmount(actualCount, ob.unit)}
               </span>
             </div>
-            <div className="text-center py-2 bg-white rounded-lg border border-emerald-200/70">
-              <span className="text-xs text-stone-500">من</span>{' '}
-              <strong className="text-emerald-900 font-bold">الربع {actualStart}</strong>{' '}
-              <span className="text-stone-400">({startInfo.surahName})</span>{' '}
-              <span className="text-xs text-stone-500">إلى</span>{' '}
-              <strong className="text-emerald-900 font-bold">الربع {actualEnd}</strong>{' '}
-              <span className="text-stone-400">({endInfo.surahName})</span>
+            <div id="revision-modal-title" className="text-center py-2 bg-white rounded-lg border border-emerald-200/70">
+              <strong className="text-emerald-900 font-bold">{obligationTitle(ob)}</strong>{' '}
+              <span className="text-stone-400">({startName}{endName !== startName ? ` — ${endName}` : ''})</span>
+              {repetition && (
+                <div className="mt-1 text-[11px] font-bold text-pink-800">{repetition} — كل تأكيد يُحتسب تكرارًا واحدًا لهذا اليوم فقط</div>
+              )}
             </div>
 
             {/* بداية ونهاية مدى المراجعة (ابدأ من / توقف عند مع نص الآيات) */}
@@ -662,7 +666,13 @@ export const CorrectListenerModal: React.FC<CorrectListenerModalProps> = ({
 
   if (!recitation) return null;
 
-  const qInfo = getQuarterInfo(recitation.quarter_number);
+  // Her submission's range (legacy rows: their quarter).
+  const [rStart, rEnd] =
+    recitation.start_seq != null && recitation.end_seq != null
+      ? [recitation.start_seq, recitation.end_seq]
+      : legacyQuarterRange(recitation.quarter_number);
+  const rTitle = obligationTitle({ startSeq: rStart, endSeq: rEnd, unit: recitation.unit ?? 'quarter' });
+  const rSurah = ayahOfSeq(rStart).surahName;
   const candidates = members.filter((m) => m.id !== recitation.listener_id);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -694,7 +704,7 @@ export const CorrectListenerModal: React.FC<CorrectListenerModalProps> = ({
               تعديل المستمعة
             </h2>
             <p className="text-xs text-stone-500">
-              الربع رقم {recitation.quarter_number} ({qInfo.surahName} - الجزء {qInfo.juz})
+              {rTitle} ({rSurah} - الجزء {Math.max(1, Math.ceil(quarterOfSeq(rStart) / 8))})
             </p>
           </div>
           <button

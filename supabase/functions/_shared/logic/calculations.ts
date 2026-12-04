@@ -17,6 +17,8 @@ import {
   programDate,
   weekdayOf,
 } from './programDate.ts';
+import { programPlanOf } from './programPlan.ts';
+import { quarterOfSeq } from './quranPositions.ts';
 
 /**
  * Parse YYYY-MM-DD as UTC midnight.
@@ -260,11 +262,15 @@ export function calculateCycleInfo(
   targetDateStr: string =
     programDate()
 ): CycleInfo {
-  const totalQuarters =
-    settings.total_quarters || 240;
+  /*
+   * The cycle's length comes from its program plan (daily-amount
+   * settings): 240 days in the legacy plan (1 quarter a day), up to
+   * 604 in page mode. "quarter_of_day" stays the PROGRAM DAY index:
+   * every Tasmi'a / revision obligation is identified by it.
+   */
+  const plan = programPlanOf(settings);
 
-  const reviewWindow =
-    settings.review_window || 8;
+  const totalQuarters = plan.totalDays;
 
   const startDate =
     settings.start_date ||
@@ -334,6 +340,13 @@ export function calculateCycleInfo(
 
       today_date:
         targetDateStr,
+
+      total_program_days:
+        totalQuarters,
+
+      tasmia_today: null,
+
+      revision_today: null,
     };
   }
 
@@ -468,16 +481,25 @@ export function calculateCycleInfo(
   const quarterOfDay =
     effectiveCycleDay;
 
+  const tasmiaToday =
+    plan.tasmia(effectiveCycleDay);
+
+  const revisionToday =
+    plan.revision(effectiveCycleDay);
+
+  /*
+   * Legacy quarter view of today's review (whole quarters it touches);
+   * the dashboards show revision_today's exact range.
+   */
   const reviewStart =
-    Math.max(
-      1,
-      effectiveCycleDay -
-        reviewWindow +
-        1
-    );
+    revisionToday
+      ? Math.max(1, quarterOfSeq(revisionToday.startSeq))
+      : 1;
 
   const reviewEnd =
-    effectiveCycleDay;
+    revisionToday
+      ? Math.max(reviewStart, Math.min(240, quarterOfSeq(revisionToday.endSeq - 1)))
+      : reviewStart;
 
   const reviewCount =
     reviewEnd -
@@ -542,12 +564,27 @@ export function calculateCycleInfo(
 
     today_date:
       targetDateStr,
+
+    total_program_days:
+      totalQuarters,
+
+    tasmia_today:
+      tasmiaToday,
+
+    revision_today:
+      revisionToday,
   };
 }
 
 
 /**
  * TASMI'A / RECITATION LOGIC
+ *
+ * "Quarter" below is the OBLIGATION index, i.e. the program day: in
+ * the legacy plan day N owed quarter N; with daily-amount settings day
+ * N owes the range programPlan.ts gives it (a page, 3 quarters, …).
+ * A submission fulfils exactly one program day (program_day, or the
+ * quarter number of a legacy row).
  *
  * The member must always complete the
  * OLDEST missing quarter first.
@@ -574,7 +611,9 @@ export function calculateMemberRequiredQuarter(
   recitationLogs: {
     member_id?: string;
     reciter_id?: string;
-    quarter_number: number;
+    quarter_number?: number | null;
+    // The obligation's program day (legacy rows: their quarter number IS the program day).
+    program_day?: number | null;
   }[]
 ): {
   requiredQuarter: number;
@@ -627,12 +666,15 @@ export function calculateMemberRequiredQuarter(
       log.member_id ||
       log.reciter_id;
 
+    const day =
+      log.program_day ??
+      log.quarter_number;
+
     if (
-      logMemberId === memberId
+      logMemberId === memberId &&
+      day
     ) {
-      completedQuarters.add(
-        log.quarter_number
-      );
+      completedQuarters.add(day);
     }
   }
 

@@ -11,11 +11,14 @@ import {
   DistantReviewAssignment,
   DistantReviewCompletion,
   VoidedDailyRecord,
+  EliminationCheckRow,
+  EliminationConfig,
+  MemberStatusEventRow,
+  Obligation,
 } from '../types';
 import { isPeerTestLive } from '../lib/peerTests';
 import { PeerTestCard } from './PeerTestCard';
 import { PeerTestingModal } from './PeerTestingModal';
-import { getQuarterInfo, getQuarterBounds, getRangeBounds } from '../data/quranData';
 import {
   calculateMemberRequiredQuarter,
   applyMandatoryCheckpoint,
@@ -31,6 +34,18 @@ import {
   SEVERE_DELAY_THRESHOLD,
   addDays,
   isPausedDate,
+  programPlanOf,
+  obligationTitle,
+  obligationShort,
+  rangeBounds,
+  repetitionLabel,
+  arabicAmount,
+  rangeUnitCount,
+  ayahOfSeq,
+  quarterOfSeq,
+  pageOfSeq,
+  currentNewMisses,
+  type SeqBounds,
 } from '../lib/calculations';
 import { buildMemberNotifications, type MemberNotification, type MemberNotificationTarget } from '../lib/notifications';
 import {
@@ -64,14 +79,12 @@ interface RevisionDayItem {
   isToday: boolean;
   isMissed: boolean;
   isReviewed: boolean;
-  reviewStart: number;
-  reviewEnd: number;
-  reviewCount: number;
+  // The day's revision obligation (program day + server-identical range); null: nothing owed.
+  obligation: Obligation | null;
   dateLabel: string;
   surahStart: string;
   surahEnd: string;
-  bounds: ReturnType<typeof getRangeBounds>;
-  cycleInfoForDay: CycleInfo;
+  bounds: SeqBounds | null;
   // Rest / pause day with nothing owed: no new revision obligation today
   isNoObligationDay?: boolean;
 }
@@ -98,7 +111,7 @@ interface MemberDashboardProps {
   voidedRecords?: VoidedDailyRecord[];
   onCompleteDistantReview?: (assignmentId: string) => Promise<string>;
   onRecordRecitation: (payload: {
-    quarter_number: number;
+    program_day: number;
     listener_id: string;
     notes?: string;
   }) => Promise<void>;
@@ -110,6 +123,19 @@ interface MemberDashboardProps {
   onNotificationsChange?: (items: MemberNotification[]) => void;
   // A notification was opened: bring its card into view (nonce: each click counts).
   focusRequest?: { target: MemberNotificationTarget; nonce: number } | null;
+  // Automatic initial elimination: the rule, her latest daily check and her status history.
+  autoEliminationConfig?: EliminationConfig | null;
+  eliminationChecks?: EliminationCheckRow[];
+  statusEvents?: MemberStatusEventRow[];
+}
+
+/** Juz of a position (program quarters nest in the juz: 8 quarters each). */
+const juzOfSeq = (seq: number) => Math.max(1, Math.ceil(quarterOfSeq(seq) / 8));
+
+/** «من الربع / إلى الربع» numbers of a range in its unit. */
+function unitSpan(ob: Pick<Obligation, 'startSeq' | 'endSeq' | 'unit'>) {
+  const of = ob.unit === 'page' ? pageOfSeq : quarterOfSeq;
+  return { from: Math.max(1, of(ob.startSeq)), to: Math.max(1, of(ob.endSeq - 1)), word: ob.unit === 'page' ? 'الصفحة' : 'الربع' };
 }
 
 export const MemberDashboard: React.FC<MemberDashboardProps> = ({
@@ -136,7 +162,12 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   loading,
   onNotificationsChange,
   focusRequest,
+  autoEliminationConfig,
+  eliminationChecks = [],
+  statusEvents = [],
 }) => {
+  // The cycle's program plan (daily-amount settings): what each program day owes.
+  const plan = programPlanOf(settings);
   const [isRecitationModalOpen, setIsRecitationModalOpen] = useState(false);
   const [isPeerTestOpen, setIsPeerTestOpen] = useState(false);
   const [isRevisionModalOpen, setIsRevisionModalOpen] = useState(false);
@@ -170,7 +201,8 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
     cycleInfo.quarter_of_day,
     cycleInfo.has_started
       ? memberCheckpoint({ tests: peerTests, passedAttempts: peerTestAttempts.filter((a) => a.status === 'passed') }, currentUser.id)
-      : null
+      : null,
+    plan.tasmiaStartSeq
   );
   const userQuarterStatus = {
     ...rawQuarterStatus,
@@ -261,17 +293,37 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
       )
   );
   const isBlockedByPeerTest = Boolean(cycleInfo.has_started && checkpointGate.blockingTest);
-  const currentRecitationQuarterNum = isAllCaughtUp
-    ? cycleInfo.quarter_of_day
-    : userQuarterStatus.requiredQuarter;
-  const requiredQuarterInfo = getQuarterInfo(userQuarterStatus.requiredQuarter);
-  const groupQuarterInfo = getQuarterInfo(cycleInfo.quarter_of_day);
-  const currentRecitationQuarterInfo = isAllCaughtUp ? groupQuarterInfo : requiredQuarterInfo;
-  const recitationBounds = getQuarterBounds(currentRecitationQuarterNum);
+  // The Tasmi'a obligation shown: the one she must recite now (oldest missing), or today's when caught up.
+  const currentRecitationDay = isAllCaughtUp ? cycleInfo.quarter_of_day : userQuarterStatus.requiredQuarter;
+  const recitationObligation = plan.tasmia(currentRecitationDay) ?? plan.tasmia(Math.min(currentRecitationDay, plan.totalDays));
+  const todayTasmia = plan.tasmia(cycleInfo.quarter_of_day);
+  const recitationTitle = recitationObligation ? obligationTitle(recitationObligation) : '';
+  const recitationShort = recitationObligation ? obligationShort(recitationObligation) : '';
+  const todayShort = todayTasmia ? obligationShort(todayTasmia) : '';
+  const recitationBounds = recitationObligation ? rangeBounds(recitationObligation.startSeq, recitationObligation.endSeq) : null;
+  const recitationStartRef = recitationObligation ? ayahOfSeq(recitationObligation.startSeq) : null;
+  // Wording: the legacy plan keeps «الربع / أرباع»; other plans count program days.
+  const legacyWording = plan.isLegacyTasmia;
+  const missedTasmiaText = (n: number) =>
+    legacyWording
+      ? `${n} ${n === 1 ? 'ربع تسميع فائت' : n === 2 ? 'ربعين تسميع فائتين' : 'أرباع تسميع فائتة'}`
+      : `${n} ${n === 1 ? 'يوم تسميع فائت' : n === 2 ? 'يومَي تسميع فائتين' : 'أيام تسميع فائتة'}`;
 
-  const reviewStartInfo = getQuarterInfo(cycleInfo.review_start);
-  const reviewEndInfo = getQuarterInfo(cycleInfo.review_end);
-  const revisionBounds = getRangeBounds(cycleInfo.review_start, cycleInfo.review_end);
+  // A day's revision item (obligation of its program day, the same range the database stores).
+  const revisionItem = (date: string, programDay: number | null, isToday: boolean, isMissed: boolean, isReviewed: boolean): RevisionDayItem => {
+    const ob = programDay ? plan.revision(programDay) : null;
+    return {
+      date,
+      isToday,
+      isMissed,
+      isReviewed,
+      obligation: ob,
+      dateLabel: isToday && !isMissed ? formatArabicDateWithDayName(date) : formatArabicDateWithDayName(date),
+      surahStart: ob ? ayahOfSeq(ob.startSeq).surahName : '',
+      surahEnd: ob ? ayahOfSeq(ob.endSeq - 1).surahName : '',
+      bounds: ob ? rangeBounds(ob.startSeq, ob.endSeq) : null,
+    };
+  };
 
   // Construct list of active revision days (past missed days in chronological order + today)
   const revisionDays: RevisionDayItem[] = useMemo(() => {
@@ -279,73 +331,28 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
 
     const items: RevisionDayItem[] = [];
 
-    // 1. Past missed dates (active cycle dates before today without a revision log)
+    // 1. Past missed dates (active cycle dates before today without a revision log): each is the
+    //    obligation of its own program day (its own chunk repetition in chunked mode).
     for (const dStr of userRevisionStatus.pastMissedDates) {
-      const dayCycle = calculateCycleInfo(
-        settings || {
-          id: '',
-          start_date: cycleInfo.start_date,
-          total_quarters: 240,
-          review_window: 8,
-          current_cycle_number: cycleInfo.current_cycle_number,
-          is_paused: cycleInfo.is_paused,
-          paused_at: cycleInfo.paused_at ?? null,
-          total_paused_days: cycleInfo.paused_days_count,
-        },
-        restDays,
-        dStr
-      );
-
-      const sInfo = getQuarterInfo(dayCycle.review_start);
-      const eInfo = getQuarterInfo(dayCycle.review_end);
-      const bounds = getRangeBounds(dayCycle.review_start, dayCycle.review_end);
-
-      items.push({
-        date: dStr,
-        isToday: false,
-        isMissed: true,
-        isReviewed: false,
-        reviewStart: dayCycle.review_start,
-        reviewEnd: dayCycle.review_end,
-        reviewCount: dayCycle.review_count,
-        dateLabel: formatArabicDateWithDayName(dStr),
-        surahStart: sInfo.surahName,
-        surahEnd: eInfo.surahName,
-        bounds,
-        cycleInfoForDay: dayCycle,
-      });
+      const day = activeCycleDates.indexOf(dStr) + 1;
+      items.push(revisionItem(dStr, day > 0 ? day : null, false, true, false));
     }
 
     // 2. Today — only when today is an ACTIVE program day. Rest days and
     //    pause days create no new revision obligation.
     if (!userRevisionStatus.isTodayProgramDay) return items;
 
-    const todayReviewBounds = getRangeBounds(cycleInfo.review_start, cycleInfo.review_end);
-    items.push({
-      date: cycleInfo.today_date,
-      isToday: true,
-      isMissed: false,
-      isReviewed: hasReviewedToday,
-      reviewStart: cycleInfo.review_start,
-      reviewEnd: cycleInfo.review_end,
-      reviewCount: cycleInfo.review_count,
-      dateLabel: formatArabicDateWithDayName(cycleInfo.today_date),
-      surahStart: reviewStartInfo.surahName,
-      surahEnd: reviewEndInfo.surahName,
-      bounds: todayReviewBounds,
-      cycleInfoForDay: cycleInfo,
-    });
+    items.push(revisionItem(cycleInfo.today_date, cycleInfo.quarter_of_day, true, false, hasReviewedToday));
 
     return items;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     cycleInfo,
-    settings,
-    restDays,
+    plan,
+    activeCycleDates,
     userRevisionStatus.pastMissedDates,
     userRevisionStatus.isTodayProgramDay,
     hasReviewedToday,
-    reviewStartInfo.surahName,
-    reviewEndInfo.surahName,
   ]);
 
   const clampedRevisionIndex = revisionDays.length === 0
@@ -356,20 +363,23 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   // the last active day's revision is done and there is no new obligation.
   const isNoObligationDay = revisionDays.length === 0 && !userRevisionStatus.isTodayProgramDay;
   const currentRevisionItem: RevisionDayItem = revisionDays[clampedRevisionIndex] || {
-    date: cycleInfo.today_date,
-    isToday: true,
-    isMissed: false,
-    isReviewed: isNoObligationDay || hasReviewedToday,
-    isNoObligationDay,
-    reviewStart: cycleInfo.review_start,
-    reviewEnd: cycleInfo.review_end,
-    reviewCount: cycleInfo.review_count,
+    ...revisionItem(cycleInfo.today_date, cycleInfo.quarter_of_day, true, false, isNoObligationDay || hasReviewedToday),
     dateLabel: 'اليوم',
-    surahStart: reviewStartInfo.surahName,
-    surahEnd: reviewEndInfo.surahName,
-    bounds: revisionBounds,
-    cycleInfoForDay: cycleInfo,
+    isNoObligationDay,
   };
+  const currentRevisionOb = currentRevisionItem.obligation;
+  const currentRevisionSpan = currentRevisionOb ? unitSpan(currentRevisionOb) : null;
+  const currentRevisionCount = currentRevisionOb ? rangeUnitCount(currentRevisionOb.startSeq, currentRevisionOb.endSeq, currentRevisionOb.unit) : 0;
+
+  // Automatic initial elimination: her NEW misses since her baseline (same rule as the scheduled job).
+  const autoRuleActive =
+    !!autoEliminationConfig?.enabled && !!autoEliminationConfig.effective_from && cycleInfo.today_date >= autoEliminationConfig.effective_from;
+  const myLatestCheck = eliminationChecks.find((c) => c.user_id === currentUser.id);
+  const myNewMisses = autoRuleActive
+    ? currentNewMisses({ missedQuartersCount: userQuarterStatus.pastMissedQuartersCount, missedRevisionDaysCount: userRevisionStatus.pastMissedRevisionDaysCount }, myLatestCheck)
+    : null;
+  const autoThreshold = autoEliminationConfig?.threshold ?? 3;
+  const myLastStatusEvent = statusEvents.find((e) => e.user_id === currentUser.id) || null;
 
   // Member's all-time statistics across the course
   const memberCourseStats = useMemo(() => {
@@ -413,7 +423,8 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
         isCompleted: cycleInfo.is_completed,
         isRestDay: cycleInfo.is_rest_day,
         restDayNote: cycleInfo.rest_day_note,
-        tasmia: { pastMissedCount: pastMissedQuartersCount, requiredQuarter: userQuarterStatus.requiredQuarter },
+        tasmia: { pastMissedCount: pastMissedQuartersCount, requiredQuarter: userQuarterStatus.requiredQuarter, requiredLabel: plan.tasmia(userQuarterStatus.requiredQuarter) ? obligationShort(plan.tasmia(userQuarterStatus.requiredQuarter)!) : undefined },
+        autoElimination: myNewMisses ? { tasmiaNew: myNewMisses.tasmia, revisionNew: myNewMisses.revision, threshold: autoThreshold } : null,
         revision: { pastMissedDates: userRevisionStatus.pastMissedDates },
         distant: {
           overdue: distantStatus.overdue,
@@ -436,6 +447,10 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
       userQuarterStatus.requiredQuarter,
       userRevisionStatus.pastMissedDates,
       distantStatus,
+      plan,
+      myNewMisses?.tasmia,
+      myNewMisses?.revision,
+      autoThreshold,
     ]
   );
   useEffect(() => {
@@ -517,7 +532,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
             <div className="bg-pink-950/40 rounded-2xl p-2.5 sm:p-3 border border-pink-400/20">
               <span className="text-[11px] text-pink-200 block">التسميع المنجز</span>
               <span className="text-base sm:text-lg font-bold font-mono text-pink-100">
-                {memberCourseStats.totalRecitations} <span className="text-[10px] text-pink-300 font-sans font-normal">ربع</span>
+                {memberCourseStats.totalRecitations} <span className="text-[10px] text-pink-300 font-sans font-normal">{legacyWording ? 'ربع' : 'ورد'}</span>
               </span>
             </div>
             <div className="bg-pink-950/40 rounded-2xl p-2.5 sm:p-3 border border-pink-400/20">
@@ -583,8 +598,14 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
               حسابك مُعلّق (مُقصَى) حاليًا بقرار من المشرف
             </h3>
             <p className="text-xs text-rose-800 leading-relaxed">
-              أنت في فترة إقصاء مؤقتة، ولا يمكنك تسجيل التسميع أو تأكيد المراجعة حتى يقوم المشرف بإعادة تفعيل حسابك. يستمر جدول المجموعة وربع اليوم في التقدّم بشكل طبيعي، وعند تفعيلك مجددًا ستتمكن من مواصلة التسميع واستدراك جميع الأرباع الفائتة تباعًا.
+              أنت في فترة إقصاء مؤقتة، ولا يمكنك تسجيل التسميع أو تأكيد المراجعة حتى يقوم المشرف بإعادة تفعيل حسابك. يستمر جدول المجموعة وورد اليوم في التقدّم بشكل طبيعي، وعند تفعيلك مجددًا ستتمكن من مواصلة التسميع واستدراك جميع الأوراد الفائتة تباعًا.
             </p>
+            {myLastStatusEvent?.event_type === 'eliminated' && (
+              <p id="member-elimination-reason" className="text-xs text-rose-900 font-semibold leading-relaxed">
+                {myLastStatusEvent.source === 'automatic' ? 'إقصاء مبدئي تلقائي' : 'إقصاء مبدئي من المشرفة'} — {formatArabicDateWithDayName(myLastStatusEvent.program_date)}
+                {myLastStatusEvent.reason_text ? ` — ${myLastStatusEvent.reason_text}` : ''}
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -607,7 +628,11 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
               <h3 className="font-bold text-sm text-amber-950">
                 تنبيه بوجود أوراد متأخرة يلزم استدراكها
               </h3>
-              {(pastMissedQuartersCount >= SEVERE_DELAY_THRESHOLD || pastMissedRevisionDaysCount >= SEVERE_DELAY_THRESHOLD) ? (
+              {myNewMisses && (myNewMisses.tasmia >= autoThreshold - 1 || myNewMisses.revision >= autoThreshold - 1) ? (
+                <span id="auto-elimination-warning-badge" className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-200 text-rose-900 border border-rose-300">
+                  تقصير جديد واحد آخر يؤدي إلى الإقصاء المبدئي التلقائي
+                </span>
+              ) : (pastMissedQuartersCount >= SEVERE_DELAY_THRESHOLD || pastMissedRevisionDaysCount >= SEVERE_DELAY_THRESHOLD) ? (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-200 text-rose-900 border border-rose-300">
                   تأخر حرج (يلزم الاستدراك لتجنب الإقصاء)
                 </span>
@@ -624,10 +649,20 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                 <p className="flex items-start gap-2">
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-700 mt-1.5 shrink-0" />
                   <span>
-                    لديك <strong>{pastMissedQuartersCount} {pastMissedQuartersCount === 1 ? 'ربع تسميع فائت' : pastMissedQuartersCount === 2 ? 'ربعين تسميع فائتين' : 'أرباع تسميع فائتة'}</strong> من أيام سابقة — الربع المطلوب منك استدراكه الآن: <strong>الربع {userQuarterStatus.requiredQuarter}</strong>
+                    لديك <strong>{missedTasmiaText(pastMissedQuartersCount)}</strong> من أيام سابقة — {legacyWording ? 'الربع المطلوب منك استدراكه الآن' : 'الورد المطلوب منك استدراكه الآن'}: <strong>{recitationShort}</strong>
                     {userQuarterStatus.requiredQuarter !== cycleInfo.quarter_of_day && (
-                      <span className="text-amber-800/80"> (ربع المقرأة لليوم الحالي: الربع {cycleInfo.quarter_of_day})</span>
+                      <span className="text-amber-800/80"> ({legacyWording ? 'ربع المقرأة لليوم الحالي' : 'ورد المقرأة لليوم الحالي'}: {todayShort})</span>
                     )}
+                  </span>
+                </p>
+              )}
+
+              {/* Automatic initial elimination: new misses since her baseline (old debt never counts) */}
+              {myNewMisses && (myNewMisses.tasmia > 0 || myNewMisses.revision > 0) && (
+                <p id="auto-elimination-counter" className="flex items-start gap-2">
+                  <span className="w-1.5 h-1.5 rounded-full bg-rose-700 mt-1.5 shrink-0" />
+                  <span>
+                    أيام فائتة جديدة تُحتسب للإقصاء المبدئي التلقائي: التسميع <strong>{myNewMisses.tasmia} من {autoThreshold}</strong>، المراجعة <strong>{myNewMisses.revision} من {autoThreshold}</strong> — استدراك الأوراد الفائتة يُسقطها.
                   </span>
                 </p>
               )}
@@ -686,7 +721,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                 <span>تفاصيل وموعد الانطلاق الرسمي:</span>
               </div>
               <p className="text-xs sm:text-sm text-stone-700 leading-relaxed">
-                يبدأ احتساب <strong>اليوم الأول (الربع رقم 1)</strong> تلقائيًا يوم <strong>{formatArabicDateWithDayName(cycleInfo.start_date)}</strong> في تمام الساعة <strong>5:00 صباحًا بتوقيت القاهرة</strong>. عند حلول هذا التاريخ، سيظهر ربع اليوم وتُفعَّل خيارات تسجيل التسميع وتأكيد المراجعة اليومية لكافة أعضاء المقرأة دون الحاجة لأي تدخل يدوي.
+                يبدأ احتساب <strong>اليوم الأول ({plan.tasmia(1) ? obligationTitle(plan.tasmia(1)!) : 'الربع رقم 1'})</strong> تلقائيًا يوم <strong>{formatArabicDateWithDayName(cycleInfo.start_date)}</strong> في تمام الساعة <strong>5:00 صباحًا بتوقيت القاهرة</strong>. عند حلول هذا التاريخ، سيظهر ربع اليوم وتُفعَّل خيارات تسجيل التسميع وتأكيد المراجعة اليومية لكافة أعضاء المقرأة دون الحاجة لأي تدخل يدوي.
               </p>
             </div>
 
@@ -770,7 +805,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                   <p className="text-xs text-stone-500">
                     {currentRevisionItem.isMissed
                       ? 'استدراك ورد فائت لم يُؤكَّد في موعده'
-                      : 'مراجعة فردية للأرباع السابقة'}
+                      : legacyWording ? 'مراجعة فردية للأرباع السابقة' : 'مراجعة فردية لما سبق تسميعه'}
                   </p>
                 </div>
               </div>
@@ -859,27 +894,41 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                     : 'مدى المراجعة لليوم:'}
                 </span>
                 <span className="text-[11px] font-bold text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
-                  {currentRevisionItem.reviewCount} {currentRevisionItem.reviewCount === 1 ? 'ربع واحد' : 'أرباع'}
+                  {currentRevisionOb ? arabicAmount(currentRevisionCount, currentRevisionOb.unit) : '—'}
                 </span>
               </div>
 
+              {currentRevisionOb && (
+                <div id="revision-title" className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                  <span className="font-bold text-stone-900">{obligationTitle(currentRevisionOb)}</span>
+                  {currentRevisionOb.repetitions && (
+                    <span id="revision-repetition" className="px-2 py-0.5 rounded-md bg-pink-50 text-pink-800 border border-pink-200 font-bold text-[11px]">
+                      {repetitionLabel(currentRevisionOb)}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {currentRevisionSpan && (
               <div className="bg-white p-3 rounded-xl border border-stone-200/60 flex items-center justify-between text-center">
                 <div className="flex-1">
-                  <div className="text-[10px] text-stone-400">من الربع</div>
-                  <div className="text-lg font-bold text-stone-900">{currentRevisionItem.reviewStart}</div>
+                  <div className="text-[10px] text-stone-400">من {currentRevisionSpan.word}</div>
+                  <div className="text-lg font-bold text-stone-900">{currentRevisionSpan.from}</div>
                   <div className="text-[11px] text-stone-500 font-quran">{currentRevisionItem.surahStart}</div>
                 </div>
 
                 <div className="text-stone-300 text-sm">◀ ◀</div>
 
                 <div className="flex-1">
-                  <div className="text-[10px] text-stone-400">إلى الربع</div>
-                  <div className="text-lg font-bold text-stone-900">{currentRevisionItem.reviewEnd}</div>
+                  <div className="text-[10px] text-stone-400">إلى {currentRevisionSpan.word}</div>
+                  <div className="text-lg font-bold text-stone-900">{currentRevisionSpan.to}</div>
                   <div className="text-[11px] text-stone-500 font-quran">{currentRevisionItem.surahEnd}</div>
                 </div>
               </div>
+              )}
 
               {/* بداية ونهاية مدى المراجعة (ابدأ من / توقف عند مع نص الآيات) */}
+              {currentRevisionItem.bounds && (
               <div className="text-xs bg-white p-3 rounded-2xl border border-stone-200/80 space-y-2">
                 <div className="space-y-1">
                   <div className="flex items-baseline gap-1.5 flex-wrap">
@@ -900,11 +949,16 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                   </div>
                 </div>
               </div>
+              )}
 
               <p className="text-[11px] text-stone-500 text-center">
                 {currentRevisionItem.isMissed
                   ? `💡 هذا الورد يخص يوم ${currentRevisionItem.dateLabel}. عند تأكيده سيتم تسجيل مراجعتك لهذا اليوم المتأخر.`
-                  : 'تبدأ المراجعة بربع واحد في اليوم الأول وتتسع حتى 8 أرباع ثم تنزلق يوميًا'}
+                  : currentRevisionOb?.mode === 'chunked'
+                  ? `يتكرر هذا المقطع ${currentRevisionOb.repetitions} ${currentRevisionOb.repetitions === 1 ? 'مرة' : 'مرات'} في أيام البرنامج ثم تنتقل المراجعة إلى المقطع التالي (كل تأكيد يُحتسب تكرارًا واحدًا لهذا اليوم)`
+                  : currentRevisionOb
+                  ? `مراجعة آخر ${arabicAmount(currentRevisionOb.quantity, currentRevisionOb.unit)} مما سُمِّع حتى ورد هذا اليوم، تنزلق يوميًا`
+                  : 'لا مراجعة مطلوبة'}
               </p>
             </div>
           </div>
@@ -984,11 +1038,11 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                   <p className="text-xs text-stone-500">
                     {isAllCaughtUp
                       ? isNonProgressDay
-                        ? 'مواكبة لجميع الأرباع حتى ربع آخر نشاط'
-                        : 'أتممتِ جميع الأرباع حتى اليوم'
+                        ? legacyWording ? 'مواكبة لجميع الأرباع حتى ربع آخر نشاط' : 'مواكبة لجميع الأوراد حتى ورد آخر نشاط'
+                        : legacyWording ? 'أتممتِ جميع الأرباع حتى اليوم' : 'أتممتِ جميع الأوراد حتى اليوم'
                       : isNonProgressDay
-                      ? 'يمكنكِ استدراك الأرباع الفائتة الآن'
-                      : 'سجّلي إتمامكِ للربع المطلوب'}
+                      ? legacyWording ? 'يمكنكِ استدراك الأرباع الفائتة الآن' : 'يمكنكِ استدراك الأوراد الفائتة الآن'
+                      : legacyWording ? 'سجّلي إتمامكِ للربع المطلوب' : 'سجّلي إتمامكِ للورد المطلوب'}
                   </p>
                 </div>
               </div>
@@ -998,8 +1052,8 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                 <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold bg-pink-50 text-pink-700 border border-pink-200">
                   <CheckCircle2 className="w-3.5 h-3.5 text-pink-600" />
                   {isNonProgressDay
-                    ? `مواكبة لآخر نشاط (الربع ${cycleInfo.quarter_of_day})`
-                    : `مواكبة للخطة (الربع ${cycleInfo.quarter_of_day})`}
+                    ? `مواكبة لآخر نشاط (${todayShort})`
+                    : `مواكبة للخطة (${todayShort})`}
                 </span>
               ) : isBlockedByPeerTest ? (
                 <span
@@ -1012,13 +1066,13 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
               ) : userQuarterStatus.isBehind ? (
                 <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
                   <Clock className="w-3.5 h-3.5 text-amber-600" />
-                  متأخر ({pastMissedQuartersCount} {pastMissedQuartersCount === 1 ? 'ربع' : 'أرباع'})
+                  متأخر ({pastMissedQuartersCount} {legacyWording ? (pastMissedQuartersCount === 1 ? 'ربع' : 'أرباع') : pastMissedQuartersCount === 1 ? 'يوم' : 'أيام'})
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold bg-stone-100 text-stone-700 border border-stone-200">
                   <Clock className="w-3.5 h-3.5 text-stone-600" />
                   {isNonProgressDay
-                    ? `مطلوب استدراك الربع ${cycleInfo.quarter_of_day}`
+                    ? `مطلوب استدراك ${todayShort}`
                     : 'ورد اليوم بانتظار التسميع'}
                 </span>
               )}
@@ -1028,7 +1082,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
             <div className="p-4 rounded-2xl bg-stone-50/80 border border-stone-100 space-y-2">
               <div className="flex items-baseline justify-between">
                 <span className="text-xs font-semibold text-stone-500">
-                  {isAllCaughtUp
+                  {(isAllCaughtUp
                     ? isNonProgressDay
                       ? 'ربع آخر يوم نشاط للمجموعة:'
                       : 'آخر ربع مقرر للمجموعة اليوم:'
@@ -1038,7 +1092,8 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                     ? 'الربع المطلوب منكِ تسميعه الآن (تعويض سابق):'
                     : isNonProgressDay
                     ? 'الربع المطلوب تسميعه (استدراك):'
-                    : 'الربع المطلوب تسميعه اليوم:'}
+                    : 'الربع المطلوب تسميعه اليوم:'
+                  ).replace(/الربع|ربع/, (m) => (legacyWording ? m : m === 'الربع' ? 'الورد' : 'ورد'))}
                 </span>
                 <span
                   className={`text-sm font-bold ${
@@ -1049,21 +1104,28 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                       : 'text-pink-700'
                   }`}
                 >
-                  الربع رقم {isAllCaughtUp ? cycleInfo.quarter_of_day : userQuarterStatus.requiredQuarter}
+                  <span id="tasmia-obligation-title">{recitationTitle}</span>
                 </span>
               </div>
 
               {userQuarterStatus.isBehind && !isAllCaughtUp && (
                 <div className="text-[11px] bg-amber-50 text-amber-900 border border-amber-200 rounded-lg p-2 font-medium">
-                  ⚠️ ربع المجموعة الحالي لليوم هو <strong>{cycleInfo.quarter_of_day}</strong>. نظرًا لعدم تسجيل أرباع سابقة، يلزمك تسميع الربع <strong>{userQuarterStatus.requiredQuarter}</strong> أولاً.
+                  {legacyWording ? (
+                    <>⚠️ ربع المجموعة الحالي لليوم هو <strong>{cycleInfo.quarter_of_day}</strong>. نظرًا لعدم تسجيل أرباع سابقة، يلزمك تسميع الربع <strong>{userQuarterStatus.requiredQuarter}</strong> أولاً.</>
+                  ) : (
+                    <>⚠️ ورد المجموعة لليوم هو <strong>{todayShort}</strong>. نظرًا لوجود أوراد سابقة لم تُسجَّل، يلزمك تسميع <strong>{recitationShort}</strong> أولاً (الأقدم فالأقدم).</>
+                  )}
                 </div>
               )}
 
+              {recitationStartRef && (
               <div className="font-quran text-lg text-stone-900 font-bold">
-                سورة {currentRecitationQuarterInfo.surahName} (الجزء {currentRecitationQuarterInfo.juz})
+                سورة {recitationStartRef.surahName} (الجزء {juzOfSeq(recitationStartRef.seq)})
               </div>
+              )}
 
-              {/* بداية ونهاية الربع (ابدأ من / توقف عند مع نص الآيات) */}
+              {/* بداية ونهاية الورد (ابدأ من / توقف عند مع نص الآيات) */}
+              {recitationBounds && (
               <div className="text-xs bg-white p-3 rounded-2xl border border-stone-200/80 space-y-2">
                 <div className="space-y-1">
                   <div className="flex items-baseline gap-1.5 flex-wrap">
@@ -1084,6 +1146,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                   </div>
                 </div>
               </div>
+              )}
             </div>
           </div>
 
@@ -1124,13 +1187,13 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                   <span>
                     {isAllCaughtUp
                       ? isNonProgressDay
-                        ? `مواكبة لجميع الأرباع حتى ربع آخر نشاط (${cycleInfo.quarter_of_day})`
-                        : 'أتممتِ ربع اليوم'
+                        ? `مواكبة لجميع الأوراد حتى ورد آخر نشاط (${todayShort})`
+                        : legacyWording ? 'أتممتِ ربع اليوم' : 'أتممتِ ورد اليوم'
                       : userQuarterStatus.isBehind
-                      ? `استدراك تسميع الربع ${userQuarterStatus.requiredQuarter} (سابق)`
+                      ? `استدراك تسميع ${recitationShort} (سابق)`
                       : isNonProgressDay
-                      ? `تسجيل تسميع الربع ${cycleInfo.quarter_of_day} (استدراك)`
-                      : `تسجيل تسميع الربع ${userQuarterStatus.requiredQuarter}`}
+                      ? `تسجيل تسميع ${todayShort} (استدراك)`
+                      : `تسجيل تسميع ${recitationShort}`}
                   </span>
                 </>
               )}
@@ -1190,7 +1253,9 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
         currentUser={currentUser}
         members={peerMembers}
         cycleInfo={cycleInfo}
-        recitations={recitations}
+        obligation={isAllCaughtUp ? null : recitationObligation}
+        isBehind={userQuarterStatus.isBehind}
+        groupTodayLabel={todayShort}
         loading={loading}
       />
 
@@ -1206,9 +1271,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
         targetDate={selectedRevisionTarget?.date}
         targetDateLabel={selectedRevisionTarget?.dateLabel}
         isMissedDay={selectedRevisionTarget?.isMissed}
-        reviewStart={selectedRevisionTarget?.reviewStart}
-        reviewEnd={selectedRevisionTarget?.reviewEnd}
-        reviewCount={selectedRevisionTarget?.reviewCount}
+        obligation={selectedRevisionTarget?.obligation ?? null}
       />
     </div>
   );

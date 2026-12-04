@@ -6,8 +6,10 @@
 // page loads). Writes are kept in localStorage, so they survive a page reload like server rows do.
 // Minimal batch scoping mirrors RLS: a batch admin reads only her batches, a member only her own.
 
-import { programDayOfDate } from '../../supabase/functions/_shared/logic/calculations.ts';
+import { getActiveCycleDates, programDayOfDate } from '../../supabase/functions/_shared/logic/calculations.ts';
 import { buildProgramSettings } from '../../supabase/functions/_shared/logic/programState.ts';
+import { buildProgramPlan, revisionChangeDay, type TrackSegment } from '../../supabase/functions/_shared/logic/programPlan.ts';
+import { quarterEndSeq, quarterStartSeq } from '../../supabase/functions/_shared/logic/quranPositions.ts';
 
 type Row = Record<string, any>;
 type World = { userId: string | null; tables: Record<string, Row[]>; today?: string };
@@ -59,7 +61,16 @@ function visible(name: string, r: Row): boolean {
     case 'tasmia_submissions':
     case 'review_confirmations':
     case 'peer_tests':
+    case 'program_track_segments':
       return batches.has(cycleBatch(r.cycle_id));
+    case 'member_status_events':
+    case 'auto_elimination_checks': {
+      if (r.user_id === me) return true;
+      if (profile(me)?.role !== 'admin') return false;
+      return batches.has(r.batch_id) || table('batch_memberships').some((m) => m.user_id === r.user_id && m.membership_role === 'member' && batches.has(m.batch_id));
+    }
+    case 'auto_elimination_runs':
+      return profile(me)?.role === 'admin';
     case 'batch_memberships':
       return batches.has(r.batch_id);
     case 'distant_review_completions': {
@@ -88,10 +99,17 @@ class Query implements PromiseLike<any> {
   private payload: any = null;
   private singleMode: 'one' | 'maybe' | null = null;
   private embed: string | null = null;
+  private embedBatch: string | null = null;
   constructor(private name: string) {}
   select(cols = '*') {
     const m = /(\w+):profiles!\w+\(/.exec(cols);
     this.embed = m ? m[1] : null;
+    const b = /(\w+):batches!inner\(/.exec(cols);
+    this.embedBatch = b ? b[1] : null;
+    return this;
+  }
+  lt(c: string, v: unknown) {
+    this.filters.push((r) => r[c] < (v as any));
     return this;
   }
   eq(c: string, v: unknown) {
@@ -107,7 +125,12 @@ class Query implements PromiseLike<any> {
     return this;
   }
   is(c: string, v: unknown) {
-    this.filters.push((r) => (r[c] ?? null) === v);
+    // 'batch.archived_at' on an embedded batch (the directory query).
+    const [rel, col] = c.includes('.') ? c.split('.') : [null, c];
+    this.filters.push((r) => {
+      const row = rel ? table('batches').find((b) => b.id === r.batch_id) ?? {} : r;
+      return (row[col] ?? null) === v;
+    });
     return this;
   }
   order(c: string, o?: { ascending?: boolean }) {
@@ -154,7 +177,23 @@ class Query implements PromiseLike<any> {
       const list: Row[] = (Array.isArray(this.payload) ? this.payload : [this.payload]).map((r: Row) => ({ id: newId(), created_at: new Date().toISOString(), ...r }));
       if (this.name === 'tasmia_submissions' || this.name === 'review_confirmations') {
         for (const r of list) {
-          const day = this.name === 'tasmia_submissions' ? r.quarter_number : r.program_day;
+          // The database guards: the obligation's range comes from the plan (never from the browser).
+          const plan = buildProgramPlan(table('program_track_segments').filter((s) => s.cycle_id === r.cycle_id) as TrackSegment[]);
+          if (this.name === 'tasmia_submissions') {
+            r.program_day ??= r.quarter_number;
+            const ob = plan.tasmia(r.program_day);
+            if (!ob) return err('لا يوجد ورد تسميع لهذا اليوم.', '23514');
+            Object.assign(r, { start_seq: ob.startSeq, end_seq: ob.endSeq, unit: ob.unit, quantity: ob.quantity, quarter_number: ob.startSeq === quarterStartSeq(r.program_day) && ob.endSeq === quarterEndSeq(r.program_day) ? r.program_day : null });
+            if (table('tasmia_submissions').some((x) => x.cycle_id === r.cycle_id && x.user_id === r.user_id && (x.program_day ?? x.quarter_number) === r.program_day))
+              return err('duplicate key value violates unique constraint', '23505');
+          } else {
+            const ob = plan.revision(r.program_day);
+            if (!ob) return err('لا توجد مراجعة مطلوبة لهذا اليوم.', '23514');
+            Object.assign(r, { start_seq: ob.startSeq, end_seq: ob.endSeq, unit: ob.unit, mode: ob.mode, chunk_no: ob.chunkNo, repetition_no: ob.repetitionNo, repetitions: ob.repetitions, start_quarter: null, end_quarter: null });
+            if (table('review_confirmations').some((x) => x.cycle_id === r.cycle_id && x.user_id === r.user_id && x.program_day === r.program_day))
+              return err('duplicate key value violates unique constraint', '23505');
+          }
+          const day = this.name === 'tasmia_submissions' ? r.program_day : r.program_day;
           if (table('distant_review_assignments').some((a) => a.cycle_id === r.cycle_id && a.review_date === programToday() && a.cancelled_program_day != null && day >= a.cancelled_program_day))
             return err('تحوّل اليوم إلى يوم مراجعة بعيدة، ولا يوجد ورد يومي جديد اليوم. يرجى تحديث الصفحة.', '23514');
         }
@@ -180,6 +219,7 @@ class Query implements PromiseLike<any> {
       out = [...out].sort((a, b) => (a[c] < b[c] ? -1 : a[c] > b[c] ? 1 : 0) * (asc ? 1 : -1));
     out = out.slice(this.from, this.to + 1);
     if (this.embed) out = out.map((r) => ({ ...r, [this.embed!]: profile(r.user_id) ?? null }));
+    if (this.embedBatch) out = out.map((r) => ({ ...r, [this.embedBatch!]: table('batches').find((b) => b.id === r.batch_id) ?? null }));
     out = JSON.parse(JSON.stringify(out));
     if (this.singleMode === 'one' && out.length !== 1) return err('JSON object requested, multiple (or no) rows returned', 'PGRST116');
     if (this.singleMode) return { data: out[0] ?? null, error: null };
@@ -274,7 +314,7 @@ function createToday(body: any, batchId: string, cycle: Row, today: string) {
     const voidedTable = table('voided_daily_records');
     const base = (r: Row, kind: string) => ({ id: newId(), assignment_id: row.id, cycle_id: r.cycle_id, user_id: r.user_id, kind, original_id: r.id, program_day: day, program_date: today, voided_at: new Date().toISOString(), voided_by: uid() });
     world.tables.tasmia_submissions = table('tasmia_submissions').filter((r) => {
-      if (r.cycle_id !== cycle.id || r.quarter_number !== day) return true;
+      if (r.cycle_id !== cycle.id || (r.program_day ?? r.quarter_number) !== day) return true;
       voidedTable.push({ ...base(r, 'tasmia'), listener_id: r.listener_id, listener_name_snapshot: r.listener_name_snapshot, notes: r.notes, recorded_at: r.submitted_at });
       voided++;
       return false;
@@ -290,9 +330,39 @@ function createToday(body: any, batchId: string, cycle: Row, today: string) {
   return { data: { success: true, assignment: row, message: voided > 0 ? `تم تحويل اليوم إلى يوم مراجعة بعيدة، وأُلغي احتساب ${voided} من تسجيلات اليوم ضمن الورد اليومي` : 'تم تحويل اليوم إلى يوم مراجعة بعيدة' }, error: null };
 }
 
+/** Same rules as public.program_track_settings_save (tests/plan-parity-db.test.ts covers the real one). */
+function saveProgramSettings(body: any, batchId: string, today: string) {
+  const cycle = table('cycles').find((c) => c.batch_id === batchId && c.status === 'active');
+  const segs = table('program_track_segments');
+  const settings = buildProgramSettings(cycle as any, table('program_pauses').filter((p) => p.cycle_id === cycle.id) as any, table('distant_review_assignments').filter((a) => a.cycle_id === cycle.id).map((a) => a.review_date));
+  const restDays = table('group_rest_days').filter((r) => r.cycle_id === cycle.id).map((r) => ({ id: r.id, date: r.rest_date, note: '', added_by_admin_id: '', created_at: r.created_at }));
+  const next = getActiveCycleDates(cycle.starts_on, today, restDays, settings).length + 1;
+  const mine = () => segs.filter((s) => s.cycle_id === cycle.id && !s.cancelled_at) as TrackSegment[];
+  const plan = buildProgramPlan(mine());
+  const from = body.track === 'revision' ? revisionChangeDay(plan, next) : next;
+  for (const s of segs) if (s.cycle_id === cycle.id && s.track === body.track && !s.cancelled_at && s.from_program_day >= next) s.cancelled_at = new Date().toISOString();
+  const after = buildProgramPlan(mine());
+  const mode = body.track === 'tasmia' ? 'sequential' : body.mode;
+  const start = mode === 'trailing' ? null : body.track === 'tasmia' ? after.tasmia(from - 1)?.endSeq ?? 8 : (after.revision(from - 1)?.startSeq ?? 8);
+  const row = { id: newId(), cycle_id: cycle.id, track: body.track, from_program_day: from, mode, unit: body.unit, quantity: body.quantity, repetitions: mode === 'chunked' ? body.repetitions : null, start_seq: start, effective_from_date: today, created_by_name_snapshot: profile(uid())?.full_name, created_at: new Date().toISOString(), cancelled_at: null };
+  segs.push(row);
+  save();
+  return { data: { success: true, result: { segment: row, from_program_day: from }, message: 'تم حفظ المقدار اليومي، ويسري ابتداءً من يوم البرنامج التالي' }, error: null };
+}
+
 function adminActions(body: any) {
   const batches = managedBatchIds();
   const today = programToday();
+  if (body.action === 'program-settings-save') {
+    if (!batches.has(body.batch_id)) return { data: { error: 'لا تملكين صلاحية إدارة هذه الدفعة' }, error: null };
+    return saveProgramSettings(body, body.batch_id, today);
+  }
+  if (body.action === 'program-settings-cancel') {
+    const s = table('program_track_segments').find((x) => x.id === body.segment_id);
+    if (s) s.cancelled_at = new Date().toISOString();
+    save();
+    return { data: { success: true, message: 'تم إلغاء التغيير المجدول' }, error: null };
+  }
   if (body.action === 'distant-review-create' || body.action === 'distant-review-update') {
     const existing = body.assignment_id ? table('distant_review_assignments').find((x) => x.id === body.assignment_id) : null;
     const batchId = existing ? existing.batch_id : body.batch_id;

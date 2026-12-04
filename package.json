@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "functions:check": "npx -y deno@2.5.6 check --config supabase/functions/admin-users/deno.json supabase/functions/admin-users/index.ts supabase/functions/admin-actions/index.ts supabase/functions/peer-tests/index.ts"
+    "functions:check": "npx -y deno@2.5.6 check --config supabase/functions/admin-users/deno.json supabase/functions/admin-users/index.ts supabase/functions/admin-actions/index.ts supabase/functions/peer-tests/index.ts supabase/functions/auto-eliminations/index.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

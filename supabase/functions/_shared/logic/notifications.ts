@@ -34,6 +34,7 @@ export function arabicLateDays(n: number): string {
 }
 
 export type MemberNotificationKind =
+  | 'auto-elimination-risk'
   | 'tasmia-overdue'
   | 'revision-overdue'
   | 'distant-overdue'
@@ -83,7 +84,9 @@ export interface MemberNotificationInput {
   isRestDay: boolean;
   restDayNote?: string;
   /** Past missed quarters (one per program day; quarters a live mandatory test forbids are not owed) and the next one. */
-  tasmia: { pastMissedCount: number; requiredQuarter: number };
+  tasmia: { pastMissedCount: number; requiredQuarter: number; requiredLabel?: string };
+  /** Automatic initial elimination: NEW misses since her baseline (autoElimination.ts); absent when the rule is off. */
+  autoElimination?: { tasmiaNew: number; revisionNew: number; threshold: number } | null;
   /** calculateMemberRevisionStatus: past program days with no review (oldest first). */
   revision: { pastMissedDates: string[] };
   /** calculateMemberDistantReviewStatus (active cycle). */
@@ -118,10 +121,29 @@ export function buildMemberNotifications(input: MemberNotificationInput): Member
   const debtsApply = input.isActive && input.hasStarted && !input.isCompleted;
 
   if (debtsApply) {
+    // One more NEW missed day in a track would trigger the automatic initial elimination.
+    const auto = input.autoElimination;
+    if (auto && (auto.tasmiaNew >= auto.threshold - 1 || auto.revisionNew >= auto.threshold - 1)) {
+      const tracks = [auto.tasmiaNew >= auto.threshold - 1 ? 'التسميع' : '', auto.revisionNew >= auto.threshold - 1 ? 'المراجعة' : ''].filter(Boolean).join(' و');
+      out.push({
+        id: 'auto-elimination-risk',
+        key: `b:${b}:auto-risk:${input.today}`,
+        kind: 'auto-elimination-risk',
+        tone: 'serious',
+        urgent: true,
+        persistent: true,
+        title: 'تنبيه: يوم فائت جديد آخر يؤدي إلى الإقصاء المبدئي التلقائي',
+        body: `لديكِ في ${tracks} أيام فائتة جديدة تقترب من حد الإقصاء التلقائي (${auto.threshold}). استدراك الأوراد الفائتة يُسقطها.`,
+        target: { kind: 'overview' },
+      });
+    }
+
     const n = input.tasmia.pastMissedCount;
     const level = debtLevel(n);
     if (level) {
       const q = input.tasmia.requiredQuarter;
+      // «الربع 5» in the legacy plan; the obligation's own label otherwise (keys keep the program day).
+      const label = input.tasmia.requiredLabel || `الربع ${q}`;
       out.push({
         id: 'tasmia-overdue',
         // The debt episode is identified by its first missed quarter.
@@ -139,10 +161,10 @@ export function buildMemberNotifications(input: MemberNotificationInput): Member
             : `تنبيه شديد: لديكِ ${arabicLateDays(n)} في التسميع`,
         body:
           level === 'light'
-            ? `الربع ${q} لم يُسمَّع في موعده، فبادري باستدراكه.`
+            ? `${label} لم يُسمَّع في موعده، فبادري باستدراكه.`
             : level === 'strong'
-            ? `بادري باستدراك التسميع قبل أن يتراكم، بدءًا من الربع ${q}.`
-            : `أنتِ تقتربين من حد الاستبعاد. يرجى استدراك التسميع سريعًا بدءًا من الربع ${q} حتى لا تصبحي معرضة للاستبعاد.`,
+            ? `بادري باستدراك التسميع قبل أن يتراكم، بدءًا من ${label}.`
+            : `أنتِ تقتربين من حد الاستبعاد. يرجى استدراك التسميع سريعًا بدءًا من ${label} حتى لا تصبحي معرضة للاستبعاد.`,
         target: { kind: 'tasmia', quarter: q },
       });
     }

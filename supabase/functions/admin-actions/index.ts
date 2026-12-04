@@ -70,7 +70,9 @@ async function cancelledProgramDay(
     )
   );
 
-  return day !== null && day <= 240 ? day : null;
+  // No 240 ceiling any more (a page-a-day cycle has up to 604 program days); the database checks this
+  // value against its own calendar (app_private.cycle_program_day_of).
+  return day;
 }
 
 function isIsoDate(value: unknown): value is string {
@@ -579,6 +581,148 @@ Deno.serve(async (req) => {
               'distant-review-update'
             ? 'تم تعديل يوم المراجعة البعيدة'
             : 'تم حذف يوم المراجعة البعيدة، وعاد هذا التاريخ يومًا عاديًا في البرنامج',
+      });
+    }
+
+    /*
+     * ====================================
+     * DAILY AMOUNTS (مقادير الورد اليومي)
+     * ====================================
+     *
+     * Batch admins of the batch (or master admins). The database computes the program day the change
+     * starts on (the NEXT program day; a chunked revision: its next chunk), the Qur'an position it
+     * continues from, and keeps every replaced pending change as history.
+     */
+    if (
+      action === 'program-settings-save' ||
+      action === 'program-settings-cancel'
+    ) {
+      const batch =
+        await requireManagedBatch(
+          admin,
+          caller,
+          body.batch_id
+        );
+
+      const toInt = (v: unknown) =>
+        v === null || v === undefined || v === ''
+          ? null
+          : Number.isInteger(Number(v))
+          ? Number(v)
+          : NaN;
+
+      const rpc =
+        action === 'program-settings-cancel'
+          ? (() => {
+              if (!isUuid(body.segment_id)) {
+                throw new HttpError('معرف التغيير غير صالح', 400);
+              }
+              return admin.rpc('program_track_settings_cancel', {
+                p_batch_id: batch.id,
+                p_segment_id: body.segment_id,
+                p_actor: caller.id,
+              });
+            })()
+          : (() => {
+              const track = String(body.track || '');
+              const quantity = toInt(body.quantity);
+              const repetitions = toInt(body.repetitions);
+              const startSeq = toInt(body.start_seq);
+              if (
+                Number.isNaN(quantity) ||
+                Number.isNaN(repetitions) ||
+                Number.isNaN(startSeq)
+              ) {
+                throw new HttpError('قيم الإعدادات يجب أن تكون أرقامًا صحيحة', 400);
+              }
+              return admin.rpc('program_track_settings_save', {
+                p_batch_id: batch.id,
+                p_track: track,
+                p_mode: track === 'tasmia' ? 'sequential' : String(body.mode || ''),
+                p_unit: String(body.unit || ''),
+                p_quantity: quantity,
+                p_repetitions: repetitions,
+                p_start_seq: startSeq,
+                p_actor: caller.id,
+              });
+            })();
+
+      const { data, error } = await rpc;
+
+      if (error || !data) {
+        const known =
+          error?.code === '23514' ||
+          error?.code === 'P0002';
+        if (!known) {
+          console.error('admin-actions program-settings failed', {
+            action,
+            batchId: batch.id,
+            code: error?.code,
+            message: error?.message,
+          });
+        }
+        return json(
+          {
+            error:
+              known && error?.message
+                ? error.message
+                : 'تعذر حفظ إعدادات المقدار اليومي',
+          },
+          error?.code === 'P0002' ? 404 : 400
+        );
+      }
+
+      return json({
+        success: true,
+        result: data,
+        message:
+          action === 'program-settings-cancel'
+            ? 'تم إلغاء التغيير المجدول'
+            : data.unchanged
+            ? 'هذه هي الإعدادات الحالية بالفعل؛ أُلغي أي تغيير مجدول'
+            : 'تم حفظ المقدار اليومي، ويسري ابتداءً من يوم البرنامج التالي',
+      });
+    }
+
+    /*
+     * ====================================
+     * AUTOMATIC INITIAL ELIMINATION: on/off + first program date (master admins only)
+     * ====================================
+     */
+    if (action === 'auto-elimination-configure') {
+      requireMaster(caller);
+
+      if (
+        body.effective_from != null &&
+        !isIsoDate(body.effective_from)
+      ) {
+        throw new HttpError('تاريخ البداية غير صالح', 400);
+      }
+
+      const { data, error } = await admin.rpc('auto_elimination_configure', {
+        p_enabled: body.enabled === true,
+        p_effective_from: body.effective_from ?? null,
+        p_actor: caller.id,
+      });
+
+      if (error || !data) {
+        return json(
+          {
+            error:
+              error?.code === '23514' && error.message
+                ? error.message
+                : 'تعذر حفظ إعداد الإقصاء التلقائي',
+          },
+          400
+        );
+      }
+
+      return json({
+        success: true,
+        config: data,
+        message: data.enabled
+          ? `تم تفعيل الإقصاء المبدئي التلقائي ابتداءً من ${data.effective_from}`
+          : 'تم إيقاف الإقصاء المبدئي التلقائي',
       });
     }
 

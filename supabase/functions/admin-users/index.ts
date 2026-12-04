@@ -15,6 +15,7 @@ import {
   errorResponse,
   type AdminCaller,
 } from '../_shared/auth.ts';
+import { computeBatchDelays, loadBatchProgram } from '../_shared/logic/batchDelays.ts';
 
 type ProfileRow = {
   id: string;
@@ -126,6 +127,63 @@ async function loadProfile(
   }
 
   return data as ProfileRow;
+}
+
+/*
+ * Initial elimination / restoration of a MEMBER (إقصاء مبدئي / إعادة تفعيل): one transaction in
+ * public.member_set_active, which records the event (manual, actor, reason, date). The member's current
+ * debt is stored with it: on a restoration it becomes her new allowance, so the misses that led to the
+ * elimination can never eliminate her again automatically (only 3 NEW misses can). The snapshot is taken
+ * under the batch's program-state token; if anything changed meanwhile the database refuses and we
+ * recompute (a few times) instead of storing a stale baseline.
+ */
+async function setMemberActive(
+  admin: SupabaseClient,
+  callerId: string,
+  userId: string,
+  active: boolean,
+  reason: string | null,
+) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let snapshot: Record<string, unknown> = {};
+    let version: number | null = null;
+    const batchId = await getMemberBatchId(admin, userId);
+    if (batchId) {
+      const { data: token, error: tokenError } = await admin.rpc('program_state_token', { p_batch_id: batchId });
+      if (tokenError || !token) throw new HttpError(tokenError?.message || 'program state', 500);
+      const { data: cycle } = await admin
+        .from('cycles')
+        .select('id, batch_id, cycle_number, starts_on')
+        .eq('batch_id', batchId)
+        .eq('status', 'active')
+        .maybeSingle();
+      if (cycle) {
+        const program = await loadBatchProgram(admin, cycle, { includeMemberIds: [userId] });
+        const delay = computeBatchDelays(program, String(token.program_date)).delayById.get(userId);
+        if (delay) {
+          snapshot = {
+            tasmia_debt: delay.missedQuartersCount,
+            revision_debt: delay.missedRevisionDaysCount,
+            snapshot_program_date: token.program_date,
+          };
+        }
+      }
+      version = Number(token.version);
+    }
+
+    const { data, error } = await admin.rpc('member_set_active', {
+      p_user_id: userId,
+      p_active: active,
+      p_actor: callerId,
+      p_reason: reason,
+      p_snapshot: snapshot,
+      p_expected_version: version,
+    });
+    if (error && error.code === '40001') continue;
+    if (error) throw new HttpError(error.message, 400);
+    return data;
+  }
+  throw new HttpError('تغيّرت بيانات الدفعة أثناء الحفظ؛ أعيدي المحاولة.', 409);
 }
 
 /*
@@ -486,6 +544,10 @@ Deno.serve(async (req) => {
       const profileUpdate:
         Record<string, unknown> = {};
 
+      // A member's elimination / restoration (recorded with its event).
+      let memberActiveChange:
+        boolean | undefined;
+
       const authUpdate:
         Record<string, unknown> = {};
 
@@ -625,14 +687,19 @@ Deno.serve(async (req) => {
           );
         }
 
-        profileUpdate.active =
-          active;
+        if (existingProfile.role === 'member') {
+          // Recorded as a member status event (see setMemberActive), after the other fields.
+          memberActiveChange = active;
+        } else {
+          profileUpdate.active =
+            active;
 
-        profileUpdate.deactivated_at =
-          active
-            ? null
-            : new Date()
-                .toISOString();
+          profileUpdate.deactivated_at =
+            active
+              ? null
+              : new Date()
+                  .toISOString();
+        }
       }
 
       /*
@@ -909,6 +976,24 @@ Deno.serve(async (req) => {
             500,
           );
         }
+      }
+
+      if (
+        memberActiveChange !== undefined &&
+        memberActiveChange !== existingProfile.active
+      ) {
+        const reason =
+          body.reason == null
+            ? null
+            : String(body.reason).trim().slice(0, 500) || null;
+
+        await setMemberActive(
+          admin,
+          caller.id,
+          userId,
+          memberActiveChange,
+          reason,
+        );
       }
 
       if (adminBatchIds) {

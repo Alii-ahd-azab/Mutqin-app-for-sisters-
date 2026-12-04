@@ -11,6 +11,7 @@ import {
   getActiveCycleDates,
   nextProgramDayStart,
   programDate,
+  programPlanOf,
 } from './lib/calculations';
 import {
   buildBatchAdminAlerts,
@@ -39,6 +40,9 @@ import {
   DistantReviewCompletion,
   DistantReviewInput,
   VoidedDailyRecord,
+  EliminationCheckRow,
+  EliminationConfig,
+  MemberStatusEventRow,
 } from './types';
 import { BookOpen, RefreshCw, Layers } from 'lucide-react';
 
@@ -84,6 +88,10 @@ const MainApp: React.FC = () => {
   const [distantReviews, setDistantReviews] = useState<DistantReviewAssignment[]>([]);
   const [distantCompletions, setDistantCompletions] = useState<DistantReviewCompletion[]>([]);
   const [voidedRecords, setVoidedRecords] = useState<VoidedDailyRecord[]>([]);
+  // Automatic initial elimination: the rule, each member's latest check, the status history.
+  const [autoEliminationConfig, setAutoEliminationConfig] = useState<EliminationConfig | null>(null);
+  const [eliminationChecks, setEliminationChecks] = useState<EliminationCheckRow[]>([]);
+  const [statusEvents, setStatusEvents] = useState<MemberStatusEventRow[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
   // Bumped after each successful load (other batches' alerts refresh with it).
@@ -146,6 +154,9 @@ const MainApp: React.FC = () => {
     setDistantReviews([]);
     setDistantCompletions([]);
     setVoidedRecords([]);
+    setAutoEliminationConfig(null);
+    setEliminationChecks([]);
+    setStatusEvents([]);
     setMemberNotifications([]);
   }, []);
 
@@ -209,6 +220,9 @@ const MainApp: React.FC = () => {
       setDistantReviews(bootstrapRes.distantReviews);
       setDistantCompletions(bootstrapRes.distantCompletions);
       setVoidedRecords(bootstrapRes.voidedRecords);
+      setAutoEliminationConfig(bootstrapRes.autoEliminationConfig);
+      setEliminationChecks(bootstrapRes.eliminationChecks);
+      setStatusEvents(bootstrapRes.statusEvents);
       setDataVersion((v) => v + 1);
     } catch (err: any) {
       if (requestId !== loadRequestRef.current) return;
@@ -250,7 +264,7 @@ const MainApp: React.FC = () => {
     const delays = computeMembersDelays(members, cycleInfo, activeDates, recitations, revisions, today, {
       tests: peerTests,
       passedAttempts: peerTestAttempts.filter((a) => a.status === 'passed'),
-    });
+    }, programPlanOf(settings));
     return buildBatchAdminAlerts(batch, members, delays);
   }, [alertBatches, selectedBatchId, settings, cycleInfo, allUsers, restDays, recitations, revisions, peerTests, peerTestAttempts]);
 
@@ -390,7 +404,7 @@ const MainApp: React.FC = () => {
 
   // Handlers for Member actions
   const handleRecordRecitation = async (payload: {
-    quarter_number: number;
+    program_day: number;
     listener_id: string;
     notes?: string;
   }) => {
@@ -636,6 +650,11 @@ const MainApp: React.FC = () => {
               onRefresh={loadAppData}
               loading={dataLoading}
               focusMember={adminFocus}
+              autoEliminationConfig={autoEliminationConfig}
+              eliminationChecks={eliminationChecks}
+              statusEvents={statusEvents}
+              dataVersion={dataVersion}
+              onSelectBatch={handleSelectBatch}
             />
           ) : (
             <MemberDashboard
@@ -662,6 +681,9 @@ const MainApp: React.FC = () => {
               loading={dataLoading}
               onNotificationsChange={setMemberNotifications}
               focusRequest={memberFocus}
+              autoEliminationConfig={autoEliminationConfig}
+              eliminationChecks={eliminationChecks}
+              statusEvents={statusEvents}
             />
           )
         ) : !initError ? (

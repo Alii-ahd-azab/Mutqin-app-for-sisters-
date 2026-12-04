@@ -441,3 +441,10 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/peer-tests/deno.json"
 entrypoint = "./functions/peer-tests/index.ts"
+
+[functions.auto-eliminations]
+enabled = true
+# Called by pg_cron (pg_net) with the shared secret header, not with a user session.
+verify_jwt = false
+import_map = "./functions/auto-eliminations/deno.json"
+entrypoint = "./functions/auto-eliminations/index.ts"

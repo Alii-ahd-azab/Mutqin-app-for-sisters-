@@ -1,6 +1,18 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { DistantReviewAssignment, DistantReviewCompletion, RecitationLog, RevisionLog, User, VoidedDailyRecord } from '../types';
-import { formatArabicDateWithDayName } from '../lib/calculations';
+import {
+  formatArabicDateWithDayName,
+  ayahOfSeq,
+  quarterOfSeq,
+  obligationTitle,
+  obligationShort,
+  legacyQuarterRange,
+  quarterStartSeq,
+  repetitionLabel,
+  isUnitBoundary,
+  END_SEQ,
+  type QuranUnit,
+} from '../lib/calculations';
 import { getQuarterInfo } from '../data/quranData';
 import { CheckCircle2, Calendar, MessageSquare, BookMarked, Check, UserCheck, Headphones, Pencil, Clock, BookOpenCheck, Ban } from 'lucide-react';
 import { CorrectListenerModal } from './Modals';
@@ -22,22 +34,50 @@ interface MemberHistoryViewProps {
 
 const VOIDED_LABEL = 'أُلغي احتسابه: تحوّل اليوم إلى مراجعة بعيدة';
 
+/** Title, sura and juz of a recorded range (legacy rows: their quarter → «الربع رقم N»). */
+function rangeInfo(start: number, end: number, unit: QuranUnit = 'quarter') {
+  return {
+    title: obligationTitle({ startSeq: start, endSeq: end, unit }),
+    short: obligationShort({ startSeq: start, endSeq: end, unit }),
+    surah: ayahOfSeq(start).surahName,
+    endSurah: ayahOfSeq(Math.min(end, END_SEQ) - 1).surahName,
+    juz: Math.max(1, Math.ceil(quarterOfSeq(start) / 8)),
+  };
+}
+
+function recitationInfo(r: Pick<RecitationLog, 'start_seq' | 'end_seq' | 'unit' | 'quarter_number' | 'program_day'>) {
+  const [s, e] = r.start_seq != null && r.end_seq != null ? [r.start_seq, r.end_seq] : legacyQuarterRange(r.quarter_number || r.program_day || 1);
+  return rangeInfo(s, e, r.unit ?? 'quarter');
+}
+
+/** «مراجعة من الربع X إلى Y» for whole quarters (legacy wording), «مراجعة الصفحات …» otherwise. */
+function revisionTitle(r: { start_seq?: number; end_seq?: number; unit?: QuranUnit; review_start_quarter?: number; review_end_quarter?: number; repetition_no?: number; repetitions?: number }) {
+  const s = r.start_seq ?? (r.review_start_quarter ? quarterStartSeq(r.review_start_quarter) : undefined);
+  const e = r.end_seq ?? (r.review_end_quarter ? quarterStartSeq(r.review_end_quarter + 1) : undefined);
+  if (s == null || e == null) return { title: 'مراجعة', surahs: '' };
+  const info = rangeInfo(s, e, r.unit ?? 'quarter');
+  const wholeQuarters = (r.unit ?? 'quarter') === 'quarter' && isUnitBoundary('quarter', s) && (e === END_SEQ || isUnitBoundary('quarter', e));
+  const base = wholeQuarters ? `مراجعة من الربع ${quarterOfSeq(s)} إلى ${quarterOfSeq(e - 1)}` : `مراجعة ${info.title}`;
+  const rep = repetitionLabel({ repetitionNo: r.repetition_no ?? null, repetitions: r.repetitions ?? null });
+  return { title: rep ? `${base} — ${rep}` : base, surahs: info.surah === info.endSurah ? info.surah : `${info.surah} - ${info.endSurah}` };
+}
+
 const VoidedRow: React.FC<{ record: VoidedDailyRecord }> = ({ record: v }) => {
-  const qInfo = getQuarterInfo(v.program_day);
+  const qInfo = v.start_seq != null && v.end_seq != null ? rangeInfo(v.start_seq, v.end_seq, v.unit) : rangeInfo(...legacyQuarterRange(v.program_day));
   return (
     <div id={`voided-${v.kind}-${v.program_day}`} className="voided-record py-3 flex items-start justify-between gap-3 text-xs opacity-80">
       <div className="space-y-1">
         <div className="flex items-center gap-2 flex-wrap">
           {v.kind === 'tasmia' ? (
             <>
-              <span className="font-bold text-stone-600">الربع رقم {v.program_day}</span>
+              <span className="font-bold text-stone-600">{qInfo.title}</span>
               <span className="text-stone-400">
-                ({qInfo.surahName} - الجزء {qInfo.juz})
+                ({qInfo.surah} - الجزء {qInfo.juz})
               </span>
             </>
           ) : (
             <span className="font-bold text-stone-600">
-              مراجعة من الربع {v.review_start_quarter} إلى {v.review_end_quarter}
+              {revisionTitle(v).title}
             </span>
           )}
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-stone-100 text-stone-600 border border-stone-300">
@@ -206,7 +246,7 @@ export const MemberHistoryView: React.FC<MemberHistoryViewProps> = ({
             ) : (
               <div className="divide-y divide-stone-100">
                 {myListeningSessions.map((rec) => {
-                  const qInfo = getQuarterInfo(rec.quarter_number);
+                  const qInfo = recitationInfo(rec);
                   const reciterName = rec.reciter_name || rec.member_name || 'أحد الزملاء';
                   return (
                     <div key={rec.id} className="py-3 flex items-start justify-between gap-3 text-xs">
@@ -216,7 +256,7 @@ export const MemberHistoryView: React.FC<MemberHistoryViewProps> = ({
                             استمعت للزميل: <strong className="text-emerald-800">{reciterName}</strong>
                           </span>
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-stone-100 text-stone-700 border border-stone-200">
-                            الربع {rec.quarter_number} ({qInfo.surahName} - الجزء {qInfo.juz})
+                            {qInfo.short} ({qInfo.surah} - الجزء {qInfo.juz})
                           </span>
                         </div>
 
@@ -298,17 +338,16 @@ export const MemberHistoryView: React.FC<MemberHistoryViewProps> = ({
               <VoidedRow key={v.id} record={v} />
             ))}
             {myRevisions.map((rev) => {
-              const startInfo = getQuarterInfo(rev.review_start_quarter);
-              const endInfo = getQuarterInfo(rev.review_end_quarter);
+              const rt = revisionTitle(rev);
               return (
                 <div key={rev.id} className="py-3 flex items-start justify-between gap-3 text-xs">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-stone-900">
-                        مراجعة من الربع {rev.review_start_quarter} إلى {rev.review_end_quarter}
+                        {rt.title}
                       </span>
                       <span className="text-stone-400">
-                        ({startInfo.surahName} - {endInfo.surahName})
+                        ({rt.surahs})
                       </span>
                     </div>
                     {rev.notes && (
@@ -337,16 +376,16 @@ export const MemberHistoryView: React.FC<MemberHistoryViewProps> = ({
             <VoidedRow key={v.id} record={v} />
           ))}
           {myRecitations.map((rec) => {
-            const qInfo = getQuarterInfo(rec.quarter_number);
+            const qInfo = recitationInfo(rec);
             return (
               <div key={rec.id} className="py-3 flex items-start justify-between gap-3 text-xs">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-bold text-stone-900">
-                      الربع رقم {rec.quarter_number}
+                      {qInfo.title}
                     </span>
                     <span className="text-stone-500">
-                      ({qInfo.surahName} - الجزء {qInfo.juz})
+                      ({qInfo.surah} - الجزء {qInfo.juz})
                     </span>
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
                       <CheckCircle2 className="w-3 h-3 text-emerald-600" />
