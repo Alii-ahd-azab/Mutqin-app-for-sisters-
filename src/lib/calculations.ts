@@ -9,3 +9,9 @@ export * from '../../supabase/functions/_shared/logic/programDate.ts';
 export * from '../../supabase/functions/_shared/logic/batchDelays.ts';
 // The mandatory peer-test checkpoint (quarters it forbids are never overdue).
 export * from '../../supabase/functions/_shared/logic/mandatoryCheckpoint.ts';
+// Daily amounts: canonical Qur'an positions, the program plan and its Arabic wording.
+export * from '../../supabase/functions/_shared/logic/quranPositions.ts';
+export * from '../../supabase/functions/_shared/logic/programPlan.ts';
+export * from '../../supabase/functions/_shared/logic/obligationLabels.ts';
+// Automatic initial elimination (the dashboards show the same numbers as the scheduled job).
+export * from '../../supabase/functions/_shared/logic/autoElimination.ts';

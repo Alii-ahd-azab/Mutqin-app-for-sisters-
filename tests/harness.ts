@@ -17,6 +17,11 @@ export const NEW_MIGRATIONS = [
   '20261027120200_notification_state.sql',
   '20261030120000_distant_review_priority_and_alert_dismissals.sql',
   '20261106120000_same_day_distant_review.sql',
+  '20261204120000_quran_positions.sql',
+  '20261204120100_program_track_settings.sql',
+  '20261204120200_obligation_ranges.sql',
+  '20261204120300_member_status_events.sql',
+  '20261204120400_auto_elimination_schedule.sql',
 ];
 
 // Minimal stand-ins for the Supabase platform objects the schema references.

@@ -14,8 +14,10 @@ import {
   DistantReviewAssignment,
   DistantReviewCompletion,
   DistantReviewInput,
+  EliminationCheckRow,
+  EliminationConfig,
+  MemberStatusEventRow,
 } from '../types';
-import { getQuarterInfo } from '../data/quranData';
 import {
   getCurrentWeekRange,
   getHijriDate,
@@ -27,7 +29,12 @@ import {
   computeMemberDelayStatus,
   calculateMemberDistantReviewStatus,
   memberCheckpoint,
+  programPlanOf,
+  obligationShort,
+  ayahOfSeq,
 } from '../lib/calculations';
+import { MembersDirectory, type MemberStatusInfo } from './MembersDirectory';
+import { ProgramAmountsSettings } from './ProgramAmountsSettings';
 import { api } from '../api/client';
 import {
   Users,
@@ -113,6 +120,14 @@ interface AdminDashboardProps {
   // An admin opened a serious alert: «إدارة الأعضاء» focused on that member; 'exclude' also
   // opens the usual exclusion confirmation (nonce: each click counts).
   focusMember?: { memberId: string; action: 'manage' | 'exclude'; nonce: number } | null;
+  // Automatic initial elimination: the rule, each member's latest check, the status history.
+  autoEliminationConfig?: EliminationConfig | null;
+  eliminationChecks?: EliminationCheckRow[];
+  statusEvents?: MemberStatusEventRow[];
+  // Bumped after each data load (the members directory refreshes with it).
+  dataVersion?: number;
+  // The members directory's scope selector may switch the dashboard to another batch.
+  onSelectBatch?: (batchId: string) => void;
 }
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -148,7 +163,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onRefresh,
   loading,
   focusMember,
+  autoEliminationConfig = null,
+  eliminationChecks = [],
+  statusEvents = [],
+  dataVersion = 0,
+  onSelectBatch,
 }) => {
+  // The cycle's program plan (daily amounts): labels and the checkpoint positions.
+  const plan = programPlanOf(settings);
+  const legacyWording = plan.isLegacyTasmia;
+  /** «الربع 12» in the legacy plan; «صفحة 125», «الصفحات 125–127», … otherwise. */
+  const dayLabel = (day: number) => {
+    const ob = plan.tasmia(day);
+    return ob ? obligationShort(ob) : `الربع ${day}`;
+  };
+  const missedWord = (n: number) => (legacyWording ? `${n} أرباع` : `${n} أيام تسميع`);
+  const [excludeReason, setExcludeReason] = useState('');
   const [activeTab, setActiveTab] = useState<'today' | 'members' | 'stats' | 'peer' | 'settings'>('today');
   const [membersSubTab, setMembersSubTab] = useState<'active' | 'excluded'>('active');
   const [memberToDeleteCompletely, setMemberToDeleteCompletely] = useState<User | null>(null);
@@ -215,7 +245,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setActiveTab('members');
     setMembersSubTab(target.is_active ? 'active' : 'excluded');
     setFlashMemberId(target.id);
-    if (focusMember.action === 'exclude' && target.is_active && target.role === 'member') setMemberToExclude(target);
+    if (focusMember.action === 'exclude' && target.is_active && target.role === 'member') { setExcludeReason(''); setMemberToExclude(target); }
   }, [focusMember, users]);
   // Scroll once the members tab has rendered the row.
   useEffect(() => {
@@ -288,6 +318,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         todayDate: cycleInfo.today_date,
         joinedOnDate: joinedOnDateFromTimestamp(m.batch_joined_at),
         checkpoint: memberCheckpoint(checkpointData, m.id),
+        plan,
       });
 
       const {
@@ -347,7 +378,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         totalTimesListened,
       };
     });
-  }, [activeMemberUsers, recitations, revisions, cycleInfo.today_date, cycleInfo.quarter_of_day, activeCycleDates, cycleDistantReviews, distantCompletions, settings, restDays, cycleInfo.has_started, checkpointData]);
+  }, [activeMemberUsers, recitations, revisions, cycleInfo.today_date, cycleInfo.quarter_of_day, activeCycleDates, cycleDistantReviews, distantCompletions, settings, restDays, cycleInfo.has_started, checkpointData, plan]);
+
+  // Per-member status for the members directory (selected batch).
+  const memberStatusById = useMemo(
+    () => new Map<string, MemberStatusInfo>(membersTodayStatus.map((s) => [s.user.id, s])),
+    [membersTodayStatus]
+  );
 
   // Aggregate metrics (active members only)
   const totalMembersCount = activeMemberUsers.length;
@@ -485,7 +522,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleExcludeMember = async (user: User) => {
     if (user.role === 'admin') return;
     try {
-      await onUpdateMember(user.id, { is_active: false });
+      await onUpdateMember(user.id, { is_active: false, ...(excludeReason.trim() ? { reason: excludeReason.trim() } : {}) });
       setActionFeedbackMsg(`تم إقصاء العضو "${user.name}" ونقله إلى قائمة الأعضاء المُقصَين.`);
       setTimeout(() => setActionFeedbackMsg(''), 4000);
     } catch (err: any) {
@@ -570,7 +607,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   اليوم رقم {cycleInfo.cycle_day}
                 </h2>
                 <p className="text-pink-100/90 text-xs sm:text-sm">
-                  الربع المطلوب اليوم: <strong>الربع {cycleInfo.quarter_of_day}</strong> • التاريخ: {getHijriDate(cycleInfo.today_date)} (الموافق {cycleInfo.today_date}م)
+                  {legacyWording ? 'الربع المطلوب اليوم' : 'ورد التسميع اليوم'}: <strong>{dayLabel(cycleInfo.quarter_of_day)}</strong> • التاريخ: {getHijriDate(cycleInfo.today_date)} (الموافق {cycleInfo.today_date}م)
                   {cycleInfo.paused_days_count > 0 && ` • (أيام إيقاف مؤقت سابقة: ${cycleInfo.paused_days_count} يوم)`}
                 </p>
               </>
@@ -854,7 +891,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <thead>
                   <tr className="bg-stone-50/80 border-b border-stone-200 text-stone-600 font-bold">
                     <th className="py-3 px-4">العضو</th>
-                    <th className="py-3 px-4">الربع المطلوب</th>
+                    <th className="py-3 px-4">{legacyWording ? 'الربع المطلوب' : 'الورد المطلوب'}</th>
                     <th className="py-3 px-4">تسميع اليوم</th>
                     <th className="py-3 px-4">مراجعة اليوم</th>
                     <th className="py-3 px-4">ملاحظات / المستمع</th>
@@ -871,7 +908,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   ) : (
                     filteredTodayMembers.map((m) => {
-                      const qInfo = getQuarterInfo(m.requiredQuarter);
+                      const reqOb = plan.tasmia(m.requiredQuarter);
+                      const qInfo = { surahName: reqOb ? ayahOfSeq(reqOb.startSeq).surahName : '' };
                       return (
                         <tr key={m.user.id} className="hover:bg-stone-50/50 transition">
                           <td className="py-3 px-4">
@@ -883,9 +921,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <AlertOctagon className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                                 <span>
                                   {m.isSeverelyBehindRecitation && m.isSeverelyBehindRevision
-                                    ? `متأخر بشدة: ${m.missedQuartersCount} أرباع و ${m.missedRevisionDaysCount} مراجعة — مؤهل للإقصاء`
+                                    ? `متأخر بشدة: ${missedWord(m.missedQuartersCount)} و ${m.missedRevisionDaysCount} مراجعة — مؤهل للإقصاء`
                                     : m.isSeverelyBehindRecitation
-                                    ? `متأخر بشدة: ${m.missedQuartersCount} أرباع فائتة — مؤهل للإقصاء`
+                                    ? `متأخر بشدة: ${missedWord(m.missedQuartersCount)} فائتة — مؤهل للإقصاء`
                                     : `متأخر بشدة: ${m.missedRevisionDaysCount} أيام مراجعة فائتة — مؤهل للإقصاء`}
                                 </span>
                               </div>
@@ -897,13 +935,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <div>
                                 <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
                                   <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                  مواكب للخطة (الربع {cycleInfo.quarter_of_day})
+                                  مواكب للخطة ({dayLabel(cycleInfo.quarter_of_day)})
                                 </span>
                               </div>
                             ) : (
                               <div>
                                 <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="font-bold text-stone-900">الربع {m.requiredQuarter}</span>
+                                  <span className="font-bold text-stone-900">{dayLabel(m.requiredQuarter)}</span>
                                   {m.waitingForTest && (
                                     <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold border bg-pink-50 text-pink-800 border-pink-200">
                                       بانتظار اجتياز الاختبار الإلزامي ({m.waitingForTest.range_start} ⟵ {m.waitingForTest.range_end})
@@ -915,7 +953,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         ? 'bg-rose-50 text-rose-800 border-rose-300'
                                         : 'bg-amber-50 text-amber-800 border-amber-200'
                                     }`}>
-                                      {m.missedQuartersCount} أرباع فائتة
+                                      {missedWord(m.missedQuartersCount)} فائتة
                                     </span>
                                   )}
                                 </div>
@@ -930,12 +968,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-bold text-[11px] bg-emerald-50 text-emerald-800 border border-emerald-200">
                                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                                   {m.todayRecsCount === 1
-                                    ? `تم التسميع (الربع ${m.todayRecs[0].quarter_number})`
-                                    : `تم تسميع (${m.todayRecsCount}) أرباع اليوم`}
+                                    ? `تم التسميع (${dayLabel(m.todayRecs[0].program_day ?? m.todayRecs[0].quarter_number)})`
+                                    : `تم تسميع (${m.todayRecsCount}) ${legacyWording ? 'أرباع' : 'أوراد'} اليوم`}
                                 </span>
                                 {m.todayRecsCount > 1 && (
                                   <div className="text-[10px] text-emerald-700 font-medium">
-                                    الأرباع: {m.todayRecs.map((r) => r.quarter_number).join('، ')}
+                                    {legacyWording ? 'الأرباع' : 'الأوراد'}: {m.todayRecs.map((r) => dayLabel(r.program_day ?? r.quarter_number).replace('الربع ', '')).join('، ')}
                                   </div>
                                 )}
                               </div>
@@ -1040,44 +1078,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
           </div>
 
-          {/* Sub-tabs: Active Members vs Excluded Members */}
-          <div className="flex items-center gap-2 border-b border-stone-200 pb-2">
-            <button
-              onClick={() => setMembersSubTab('active')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
-                membersSubTab === 'active'
-                  ? 'bg-emerald-700 text-white shadow-xs'
-                  : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
-              }`}
-            >
-              <UserCheck className="w-4 h-4" />
-              <span>الأعضاء النشطون ({activeUsers.length})</span>
-            </button>
-
-            <button
-              onClick={() => setMembersSubTab('excluded')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
-                membersSubTab === 'excluded'
-                  ? 'bg-rose-700 text-white shadow-xs'
-                  : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
-              }`}
-            >
-              <UserX className="w-4 h-4" />
-              <span>الأعضاء المُقصَون</span>
-              {excludedMemberUsers.length > 0 && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold ${
-                    membersSubTab === 'excluded'
-                      ? 'bg-rose-900 text-rose-100'
-                      : 'bg-rose-100 text-rose-700'
-                  }`}
-                >
-                  {excludedMemberUsers.length}
-                </span>
-              )}
-            </button>
-          </div>
-
           {/* Feedback banner */}
           {actionFeedbackMsg && (
             <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-3.5 flex items-center gap-2.5 text-xs text-emerald-900 font-semibold animate-in fade-in">
@@ -1086,295 +1086,69 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
 
-          {membersSubTab === 'active' && activeMemberUsers.length === 0 && (
-            <div className="rounded-2xl bg-pink-50/60 border border-pink-100 p-4 text-xs text-pink-900 flex items-center gap-2.5">
-              <Users className="w-4 h-4 text-pink-600 shrink-0" />
-              <span>لا يوجد أعضاء في هذه الدفعة حتى الآن. أضيفي أول عضوة من زر «إضافة عضو جديد».</span>
-            </div>
-          )}
-
-          {/* SUB-TAB 1: الأعضاء النشطون */}
-          {membersSubTab === 'active' && (
-            <div className="bg-white rounded-2xl border border-stone-200 shadow-2xs overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-right text-xs">
-                  <thead>
-                    <tr className="bg-stone-50/80 border-b border-stone-200 text-stone-600 font-bold">
-                      <th className="py-3 px-4">الاسم</th>
-                      <th className="py-3 px-4">رقم الهاتف</th>
-                      <th className="py-3 px-4">الدور</th>
-                      <th className="py-3 px-4">الحالة</th>
-                      <th className="py-3 px-4">الإجراءات</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-stone-100 text-stone-800">
-                    {activeUsers.map((u) => {
-                      const memberStatus = membersTodayStatus.find((s) => s.user.id === u.id);
-                      return (
-                        <tr
-                          key={u.id}
-                          id={`member-row-${u.id}`}
-                          className={`${flashMemberId === u.id ? 'notification-focus-row ' : ''}hover:bg-stone-50/50 transition`}
-                        >
-                          <td className="py-3 px-4">
-                            <div className="font-bold text-stone-900">{u.name}</div>
-                            {memberStatus?.isSeverelyBehind && (
-                              <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-300">
-                                <AlertOctagon className="w-3 h-3 text-rose-600 shrink-0" />
-                                <span>
-                                  {memberStatus.isSeverelyBehindRecitation && memberStatus.isSeverelyBehindRevision
-                                    ? `مؤهل للإقصاء (${memberStatus.missedQuartersCount} أرباع + ${memberStatus.missedRevisionDaysCount} مراجعة)`
-                                    : memberStatus.isSeverelyBehindRecitation
-                                    ? `مؤهل للإقصاء (${memberStatus.missedQuartersCount} أرباع فائتة)`
-                                    : `مؤهل للإقصاء (${memberStatus.missedRevisionDaysCount} مراجعات فائتة)`}
-                                </span>
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 font-mono text-stone-600">
-  {u.role === 'admin' && !(isMasterAdmin && !u.is_master_admin) ? '—' : u.phone}
-</td>
-                          <td className="py-3 px-4">
-                            {u.role === 'admin' ? (
-                              u.is_master_admin ? (
-                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-bold text-[10px] bg-amber-50 text-amber-900 border border-amber-200">
-                                  <Crown className="w-3 h-3 text-amber-600" />
-                                  مشرفة عامة
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-bold text-[10px] bg-rose-50 text-rose-800 border border-rose-200">
-                                  <Shield className="w-3 h-3 text-rose-600" />
-                                  مشرفة الدفعة
-                                </span>
-                              )
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-medium text-[10px] bg-stone-100 text-stone-700">
-                                عضو حافظ
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="space-y-1">
-                              {u.is_active ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700">
-                                  <UserCheck className="w-3.5 h-3.5" />
-                                  نشط
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700">
-                                  <UserX className="w-3.5 h-3.5" />
-                                  مُقصاة (غير نشطة)
-                                </span>
-                              )}
-                              {u.role === 'member' && memberStatus && (
-                                <div className="text-[10px] space-y-0.5">
-                                  <div className={memberStatus.isSeverelyBehindRecitation ? 'text-rose-700 font-bold' : memberStatus.missedQuartersCount > 0 ? 'text-amber-700 font-medium' : 'text-stone-400'}>
-                                    الأرباع الفائتة: {memberStatus.missedQuartersCount}
-                                  </div>
-                                  <div className={memberStatus.isSeverelyBehindRevision ? 'text-rose-700 font-bold' : memberStatus.missedRevisionDaysCount > 0 ? 'text-amber-700 font-medium' : 'text-stone-400'}>
-                                    المراجعات الفائتة: {memberStatus.missedRevisionDaysCount}
-                                  </div>
-                                  <div className={memberStatus.distantOverdueCount > 0 ? 'text-amber-700 font-medium' : 'text-stone-400'}>
-                                    مراجعات بعيدة متأخرة: {memberStatus.distantOverdueCount}
-                                  </div>
-                                  <div className="text-emerald-700 font-semibold">
-                                    جلسات الاستماع للزملاء: {memberStatus.totalTimesListened}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="flex items-center gap-2">
-                              {/* Edit member data */}
-                              {u.role === 'member' && (
-                                <button
-                                  onClick={() => setMemberToEdit(u)}
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${ACTION_TONE.edit} flex items-center gap-1 transition cursor-pointer`}
-                                  title="تعديل الاسم ورقم الهاتف وكلمة المرور"
-                                >
-                                  <Pencil className={`w-3.5 h-3.5 ${ACTION_ICON.edit}`} />
-                                  <span>تعديل</span>
-                                </button>
-                              )}
-
-                              {/* Move member to another batch */}
-                              {u.role === 'member' && canMoveMembers && (
-                                <button
-                                  onClick={() => setMemberToMove(u)}
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${ACTION_TONE.move} flex items-center gap-1 transition cursor-pointer whitespace-nowrap`}
-                                  title="نقل العضوة إلى دفعة أخرى مع الاحتفاظ بسجلها"
-                                >
-                                  <ArrowLeftRight className={`w-3.5 h-3.5 ${ACTION_ICON.move}`} />
-                                  <span>نقل إلى دفعة أخرى</span>
-                                </button>
-                              )}
-
-                              {/* Exclude member button (for non-admin members) */}
-                              {u.id !== currentUser.id && u.role === 'member' && (
-                                <button
-                                  onClick={() => setMemberToExclude(u)}
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${ACTION_TONE.exclude} flex items-center gap-1 transition cursor-pointer`}
-                                  title="إقصاء العضو مؤقتًا من المجموعة ونقله لقائمة الأعضاء المُقصَين"
-                                >
-                                  <UserMinus className={`w-3.5 h-3.5 ${ACTION_ICON.exclude}`} />
-                                  <span>إقصاء</span>
-                                </button>
-                              )}
-
-                              {/* Batch-admin management — master admins only (server re-checks) */}
-                              {isMasterAdmin &&
-                                u.role === 'admin' &&
-                                !u.is_master_admin &&
-                                u.id !== currentUser.id && (
-                                  <BatchAdminActions
-                                    account={u}
-                                    batches={accessibleBatches}
-                                    onChanged={(message) => {
-                                      onAccountsChanged();
-                                      setActionFeedbackMsg(message);
-                                      setTimeout(() => setActionFeedbackMsg(''), 4000);
-                                    }}
-                                  />
-                                )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* SUB-TAB 2: الأعضاء المُقصَون */}
           {membersSubTab === 'excluded' && (
-            <div className="space-y-4">
-              <div className="rounded-2xl bg-amber-50/80 border border-amber-200/90 p-4 text-xs text-amber-900 leading-relaxed flex items-start gap-3">
-                <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <p className="font-bold">ملاحظات فترة إقصاء العضو:</p>
-                  <p>
-                    • العضو المُقصَى لا يستطيع تسجيل تسميع أو تأكيد مراجعة إطلاقًا.
-                    <br />
-                    • يستمر جدول المجموعة وربع اليوم في التقدّم طبيعيًا ولا يتوقف لأجل أي عضو.
-                    <br />
-                    • تُحفظ جميع سجلات وتسميعات العضو القديمة كما هي. وعند إعادة تفعيله يعود مباشرة لقائمة الأعضاء النشطين لمواصلة التسميع واستدراك الأرباع الفائتة.
-                    <br />
-                    • اختيار "حذف نهائي" يحذف مستند العضو وسجلاته السابقة بالكامل وبلا رجعة.
-                  </p>
-                </div>
+            <div className="rounded-2xl bg-amber-50/80 border border-amber-200/90 p-4 text-xs text-amber-900 leading-relaxed flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold">ملاحظات فترة إقصاء العضو:</p>
+                <p>
+                  • العضو المُقصَى لا يستطيع تسجيل تسميع أو تأكيد مراجعة إطلاقًا.
+                  <br />
+                  • يستمر جدول المجموعة وربع اليوم في التقدّم طبيعيًا ولا يتوقف لأجل أي عضو.
+                  <br />
+                  • تُحفظ جميع سجلات وتسميعات العضو القديمة كما هي. وعند إعادة تفعيله يعود مباشرة لقائمة الأعضاء النشطين لمواصلة التسميع واستدراك الأرباع الفائتة.
+                  <br />
+                  • اختيار "حذف نهائي" يحذف مستند العضو وسجلاته السابقة بالكامل وبلا رجعة.
+                </p>
               </div>
-
-              {excludedMemberUsers.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-stone-200 p-10 text-center space-y-2">
-                  <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto">
-                    <CheckCircle2 className="w-6 h-6" />
-                  </div>
-                  <h4 className="font-bold text-stone-800 text-sm">لا يوجد أعضاء مُقصَون حاليًا</h4>
-                  <p className="text-xs text-stone-500 max-w-md mx-auto">
-                    جميع أعضاء المقرأة في حالة نشاط ومشاركون في خطة التسميع والمراجعة اليومية.
-                  </p>
-                </div>
-              ) : (
-                <div className="bg-white rounded-2xl border border-stone-200 shadow-2xs overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-right text-xs">
-                      <thead>
-                        <tr className="bg-rose-50/60 border-b border-rose-100 text-rose-900 font-bold">
-                          <th className="py-3 px-4">الاسم</th>
-                          <th className="py-3 px-4">رقم الهاتف</th>
-                          <th className="py-3 px-4">السجلات السابقة المحفوظة</th>
-                          <th className="py-3 px-4">الحالة</th>
-                          <th className="py-3 px-4">الإجراءات</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-stone-100 text-stone-800">
-                        {excludedMemberUsers.map((u) => {
-                          const userRecsCount = recitations.filter(
-                            (r) => r.member_id === u.id || r.reciter_id === u.id
-                          ).length;
-                          const userRevsCount = revisions.filter(
-                            (r) => r.member_id === u.id
-                          ).length;
-                          const userListenedCount = recitations.filter(
-                            (r) => r.listener_id === u.id && (r.member_id || r.reciter_id) !== u.id
-                          ).length;
-
-                          return (
-                            <tr key={u.id} className="hover:bg-stone-50/50 transition">
-                              <td className="py-3 px-4 font-bold text-stone-900">{u.name}</td>
-                              <td className="py-3 px-4 font-mono text-stone-600">{u.phone}</td>
-                              <td className="py-3 px-4">
-                                <span className="inline-flex items-center gap-1 text-[11px] text-stone-600 font-semibold bg-stone-100 px-2 py-0.5 rounded-md">
-                                  {userRecsCount} تسميع • {userRevsCount} مراجعة • {userListenedCount} استماع
-                                </span>
-                              </td>
-                              <td className="py-3 px-4">
-                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 bg-rose-50 px-2.5 py-0.5 rounded-md border border-rose-200">
-                                  <UserX className="w-3.5 h-3.5" />
-                                  مُقصَى (مُعلّق)
-                                </span>
-                              </td>
-                              <td className="py-3 px-4">
-                                <div className="flex items-center gap-2">
-                                  {/* Edit member data */}
-                                  <button
-                                    onClick={() => setMemberToEdit(u)}
-                                    className={`px-3 py-1.5 rounded-xl text-xs font-bold ${ACTION_TONE.edit} flex items-center gap-1.5 transition shadow-2xs cursor-pointer`}
-                                    title="تعديل الاسم ورقم الهاتف وكلمة المرور"
-                                  >
-                                    <Pencil className={`w-3.5 h-3.5 ${ACTION_ICON.edit}`} />
-                                    <span>تعديل</span>
-                                  </button>
-
-                                  {/* Move member to another batch */}
-                                  {canMoveMembers && (
-                                    <button
-                                      onClick={() => setMemberToMove(u)}
-                                      className={`px-3 py-1.5 rounded-xl text-xs font-bold ${ACTION_TONE.move} flex items-center gap-1.5 transition shadow-2xs cursor-pointer whitespace-nowrap`}
-                                      title="نقل العضوة إلى دفعة أخرى مع الاحتفاظ بسجلها"
-                                    >
-                                      <ArrowLeftRight className={`w-3.5 h-3.5 ${ACTION_ICON.move}`} />
-                                      <span>نقل إلى دفعة أخرى</span>
-                                    </button>
-                                  )}
-
-                                  {/* Reactivate Button */}
-                                  <button
-                                    onClick={() => setMemberToReactivate(u)}
-                                    className={`px-3 py-1.5 rounded-xl text-xs font-bold ${ACTION_TONE.reactivate} flex items-center gap-1.5 transition shadow-2xs cursor-pointer`}
-                                    title="إعادة تفعيل العضو وإعادته للمقرأة"
-                                  >
-                                    <RotateCcw className={`w-3.5 h-3.5 ${ACTION_ICON.reactivate}`} />
-                                    <span>إعادة التفعيل</span>
-                                  </button>
-
-                                  {/* Delete Completely Button */}
-                                  <button
-                                    onClick={() => {
-                                      setMemberToDeleteCompletely(u);
-                                      setDeleteConfirmationText('');
-                                    }}
-                                    className={`px-3 py-1.5 rounded-xl text-xs font-bold ${ACTION_TONE.delete} flex items-center gap-1.5 transition shadow-2xs`}
-                                    title="حذف نهائي للعضو وسجلاته بلا رجعة"
-                                  >
-                                    <Trash2 className={`w-3.5 h-3.5 ${ACTION_ICON.delete}`} />
-                                    <span>حذف نهائي</span>
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
             </div>
+
           )}
+
+          {/* One alphabetical directory: scope selector, Arabic search, alphabet rail (MembersDirectory) */}
+          <MembersDirectory
+            currentUser={currentUser}
+            isMasterAdmin={isMasterAdmin}
+            batch={batch}
+            accessibleBatches={accessibleBatches}
+            users={users}
+            statusById={memberStatusById}
+            legacyWording={plan.isLegacyTasmia}
+            eliminationChecks={eliminationChecks}
+            statusEvents={statusEvents}
+            autoEliminationConfig={autoEliminationConfig}
+            todayDate={cycleInfo.today_date}
+            dataVersion={dataVersion}
+            subTab={membersSubTab}
+            onSubTab={setMembersSubTab}
+            flashMemberId={flashMemberId}
+            canMoveMembers={canMoveMembers}
+            onSelectBatch={onSelectBatch}
+            onEdit={setMemberToEdit}
+            onMove={setMemberToMove}
+            onExclude={(u) => {
+              setExcludeReason('');
+              setMemberToExclude(u);
+            }}
+            onReactivate={setMemberToReactivate}
+            onDeleteCompletely={(u) => {
+              setMemberToDeleteCompletely(u);
+              setDeleteConfirmationText('');
+            }}
+            renderAdminActions={(u) =>
+              isMasterAdmin && !u.is_master_admin && u.id !== currentUser.id ? (
+                <BatchAdminActions
+                  account={u}
+                  batches={accessibleBatches}
+                  onChanged={(message) => {
+                    onAccountsChanged();
+                    setActionFeedbackMsg(message);
+                    setTimeout(() => setActionFeedbackMsg(''), 4000);
+                  }}
+                />
+              ) : null
+            }
+          />
         </div>
       )}
 
@@ -1450,10 +1224,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           )}
                         </td>
                         <td className="py-3 px-4">
-                          <span className="font-bold">الربع {m.requiredQuarter}</span>
+                          <span className="font-bold">{dayLabel(m.requiredQuarter)}</span>
                           {m.missedQuartersCount > 0 && (
                             <div className="text-[10px] text-amber-700 font-medium">
-                              فائت: {m.missedQuartersCount} أرباع
+                              فائت: {missedWord(m.missedQuartersCount)}
                             </div>
                           )}
                         </td>
@@ -1497,19 +1271,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <AlertOctagon className="w-3 h-3 text-rose-600 shrink-0" />
                               <span>
                                 {m.isSeverelyBehindRecitation && m.isSeverelyBehindRevision
-                                  ? `مؤهل للإقصاء (${m.missedQuartersCount} أرباع + ${m.missedRevisionDaysCount} مراجعة)`
+                                  ? `مؤهل للإقصاء (${missedWord(m.missedQuartersCount)} + ${m.missedRevisionDaysCount} مراجعة)`
                                   : m.isSeverelyBehindRecitation
-                                  ? `مؤهل للإقصاء (${m.missedQuartersCount} أرباع)`
+                                  ? `مؤهل للإقصاء (${missedWord(m.missedQuartersCount)})`
                                   : `مؤهل للإقصاء (${m.missedRevisionDaysCount} مراجعة)`}
                               </span>
                             </div>
                           )}
                         </td>
                         <td className="py-3 px-4">
-                          <span className="font-bold">الربع {m.requiredQuarter}</span>
+                          <span className="font-bold">{dayLabel(m.requiredQuarter)}</span>
                           {m.missedQuartersCount > 0 && (
                             <div className="text-[10px] text-amber-700 font-medium">
-                              فائت: {m.missedQuartersCount} أرباع
+                              فائت: {missedWord(m.missedQuartersCount)}
                             </div>
                           )}
                         </td>
@@ -1537,7 +1311,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </span>
                           ) : m.isBehind ? (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                              متأخر ({m.missedQuartersCount} أرباع)
+                              متأخر ({missedWord(m.missedQuartersCount)})
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
@@ -1663,6 +1437,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {activeTab === 'settings' && (
         <div className="space-y-6">
+          {/* Section: مقادير الورد اليومي + الإقصاء التلقائي */}
+          <ProgramAmountsSettings
+            batch={batch}
+            settings={settings}
+            restDays={restDays}
+            cycleInfo={cycleInfo}
+            isMasterAdmin={isMasterAdmin}
+            autoEliminationConfig={autoEliminationConfig}
+            onSaved={onRefresh}
+          />
+
           {/* Section: خاطرة اليوم (Daily Thought Editor) */}
           <DailyThoughtEditor
             currentThought={settings.daily_thought}
@@ -2081,7 +1866,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span>حالة تأخر العضو الحالية:</span>
                     </div>
                     <div className="mt-1 flex items-center gap-3 text-[11px]">
-                      <span>الأرباع الفائتة: <strong>{s.missedQuartersCount}</strong></span>
+                      <span>{legacyWording ? 'الأرباع الفائتة' : 'أيام التسميع الفائتة'}: <strong>{s.missedQuartersCount}</strong></span>
                       <span>المراجعات الفائتة: <strong>{s.missedRevisionDaysCount}</strong></span>
                     </div>
                   </div>
@@ -2107,9 +1892,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   يختفي العضو من متابعة اليوم وقوائم الاستماع المشتركة.
                 </li>
                 <li>
-                  <strong>تُحفظ كافة سجلات التسميع والمراجعة السابقة</strong> للعضو دون أي حذف، ويستمر تقدم خطة الدورة وأرباع المقرأة كالمعتاد.
+                  <strong>تُحفظ كافة سجلات التسميع والمراجعة السابقة</strong> للعضو دون أي حذف، ويستمر تقدم خطة الدورة وأوراد المقرأة كالمعتاد.
+                </li>
+                <li>
+                  يُسجَّل الإقصاء في سجل العضوة كإقصاء <strong>يدوي</strong> باسمكِ وتاريخه، ويمكن إعادة التفعيل في أي وقت.
                 </li>
               </ul>
+              <label className="block mt-3 text-[11px] font-bold text-stone-700">
+                سبب الإقصاء (اختياري — يظهر في سجل العضوة)
+                <textarea
+                  id="exclude-reason"
+                  rows={2}
+                  maxLength={500}
+                  value={excludeReason}
+                  onChange={(e) => setExcludeReason(e.target.value)}
+                  className="mt-1 w-full px-3 py-2 rounded-xl border border-stone-200 bg-stone-50 focus:bg-white focus:border-rose-600 outline-hidden text-xs resize-none"
+                />
+              </label>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">

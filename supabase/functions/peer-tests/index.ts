@@ -20,8 +20,10 @@ import {
   isBlockedByMandatoryTest,
   isPeerTestLive,
   nextTasmiaQuarter,
+  tasmiaRowRange,
   type PeerTestRow,
 } from '../_shared/peer-tests/eligibility.ts';
+import type { ProgramPlan } from '../_shared/logic/programPlan.ts';
 
 /*
  * PEER TESTING (اختبار الزملاء)
@@ -47,9 +49,11 @@ type BatchMember = {
 
 type BatchProgress = {
   quarterOfDay: number;
+  plan: ProgramPlan;
   members: BatchMember[];
   delayById: Map<string, MemberDelayStatus>;
-  completedById: Map<string, Set<number>>;
+  /** Each member's recited Qur'an as canonical ranges [start_seq, end_seq). */
+  completedById: Map<string, [number, number][]>;
 };
 
 const PAGE = 1000;
@@ -114,15 +118,17 @@ async function loadBatchProgress(admin: SupabaseClient, cycle: CycleRow): Promis
   } catch (e) {
     throw new HttpError((e as Error).message, 500);
   }
-  const { cycleInfo, members, delayById } = computeBatchDelays(program, programDate());
+  const { cycleInfo, plan, members, delayById } = computeBatchDelays(program, programDate());
 
-  const completedById = new Map<string, Set<number>>(members.map((m) => [m.id, new Set<number>()]));
+  const completedById = new Map<string, [number, number][]>(members.map((m) => [m.id, []]));
   for (const r of program.tasmia) {
-    completedById.get(r.user_id)?.add(r.quarter_number);
+    const range = tasmiaRowRange(r);
+    if (range) completedById.get(r.user_id)?.push(range);
   }
 
   return {
     quarterOfDay: cycleInfo.quarter_of_day,
+    plan,
     members: members.map((m) => ({ id: m.id, name: m.name, joined_at: m.joined_at })),
     delayById,
     completedById,
@@ -227,9 +233,10 @@ Deno.serve(async (req) => {
         .map((m) => {
           const evaluation = evaluateCandidate({
             test,
-            completedQuarters: progress.completedById.get(m.id) || new Set(),
+            completedQuarters: progress.completedById.get(m.id) || [],
             hasPassed: passed.has(m.id),
             delay: progress.delayById.get(m.id)!,
+            legacyQuarters: progress.plan.isLegacyTasmia,
           });
           return { id: m.id, name: m.name, ...evaluation };
         })
@@ -256,9 +263,10 @@ Deno.serve(async (req) => {
 
       const evaluation = evaluateCandidate({
         test,
-        completedQuarters: progress.completedById.get(candidate.id) || new Set(),
+        completedQuarters: progress.completedById.get(candidate.id) || [],
         hasPassed: passed.has(candidate.id),
         delay: progress.delayById.get(candidate.id)!,
+        legacyQuarters: progress.plan.isLegacyTasmia,
       });
       if (!evaluation.is_eligible) {
         throw new HttpError(`العضوة غير مستوفية لشروط الاختبار: ${evaluation.reasons.join('، ')}`, 400);
@@ -306,9 +314,10 @@ Deno.serve(async (req) => {
       }
       const evaluation = evaluateCandidate({
         test,
-        completedQuarters: progress.completedById.get(attempt.candidate_id) || new Set(),
+        completedQuarters: progress.completedById.get(attempt.candidate_id) || [],
         hasPassed: false,
         delay,
+        legacyQuarters: progress.plan.isLegacyTasmia,
       });
       if (!evaluation.is_eligible) {
         throw new HttpError(`العضوة غير مستوفية لشروط الاختبار: ${evaluation.reasons.join('، ')}`, 400);
@@ -486,6 +495,7 @@ Deno.serve(async (req) => {
           test: asLive,
           hasPassed: passed.has(m.id),
           nextQuarter: nextTasmiaQuarter(progress.delayById.get(m.id)!, progress.quarterOfDay),
+          startSeqOfDay: progress.plan.tasmiaStartSeq,
         })
       );
       return json({

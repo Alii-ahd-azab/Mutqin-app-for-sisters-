@@ -1,0 +1,339 @@
+// Browser end-to-end test of the three Phase-2 features on the REAL Sisters app (Vite dev server with the
+// in-memory Supabase stand-in, tests/e2e/fakeSupabase.ts) and a faked clock:
+//   1. daily amounts: page mode, several pages, a quarter→page switch (partial page), chunked revision
+//      with repetitions, the admin settings card (pending change; its date follows a later rest day);
+//   2. automatic initial elimination: the member's counter and banner, the admin's audit (automatic vs
+//      manual) — the decision itself is covered by tests/auto-elimination-db.test.ts;
+//   3. members directory: scope selector (master «كل المجموعات», multi-batch admin «كل دفعاتي», single
+//      batch admin), Arabic search normalization, Arabic sorting and sections, the alphabet rail (tap,
+//      drag, active letter, disabled letters), desktop and mobile layouts.
+//
+//   npx vite --config tests/e2e/vite.config.ts --port 4174 --strictPort      (separate terminal)
+//   PLAYWRIGHT_PATH=<playwright package dir> node tests/e2e/browser-e2e-features.mjs
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
+const APP = process.env.APP_URL || 'http://localhost:4174/';
+
+const results = [];
+const record = (check, ok, detail = '') => {
+  results.push({ check, ok: !!ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${check}${detail && !ok ? `  — ${detail}` : ''}`);
+};
+
+// December: Cairo is UTC+2.
+const cairo = (date, time) => new Date(Date.parse(`${date}T${time}Z`) - 2 * 3600_000);
+const START = '2026-12-01';
+const NOON = cairo('2026-12-10', '12:00:00'); // program day 10
+
+const ids = {
+  master: 'u-master', adminA: 'u-admin-a', adminAB: 'u-admin-ab',
+  batchA: 'b-a', batchB: 'b-b', batchC: 'b-c', cycleA: 'c-a', cycleB: 'c-b', cycleC: 'c-c',
+};
+// Batch A: names across the alphabet (hamza forms, a compound name, Latin and a digit-led name).
+const A_NAMES = [
+  'أسماء يوسف', 'إيمان خالد', 'آمنة سعيد', 'بشرى علي', 'تسنيم حسن', 'ثريا أحمد', 'جميلة فؤاد', 'حنان محمود',
+  'خديجة علي', 'دعاء سمير', 'رقية عادل', 'زينب حامد', 'سارة نبيل', 'شيماء رضا', 'صفية جمال', 'ضحى كمال',
+  'طيبة ناصر', 'عائشة محمد', 'غادة سامي', 'فاطمة الزهراء', 'قمر الدين', 'كوثر وليد', 'لبنى صلاح', 'مريم أحمد',
+  'نور الهدى', 'هبة الله فتحي', 'وفاء رشيد', 'يسرا مجدي', 'Sarah Adams', '٣ تجربة',
+];
+const memberIdOf = (i) => `u-a-${i}`;
+const AISHA = memberIdOf(A_NAMES.indexOf('عائشة محمد'));
+const MARYAM = memberIdOf(A_NAMES.indexOf('مريم أحمد'));
+const ZAINAB = memberIdOf(A_NAMES.indexOf('زينب حامد'));
+const HUDA = memberIdOf(A_NAMES.indexOf('نور الهدى'));
+
+function world({ userId, segments = [], tasmiaDays = {}, reviewDays = {}, rest = [], inactive = [], events = [], checks = [], config = null }) {
+  const p = (id, full_name, phone, role, is_master_admin = false, active = true) => ({
+    id, full_name, phone, role, active, created_at: '2026-11-01T00:00:00Z', deactivated_at: active ? null : '2026-12-08T03:05:00Z', is_master_admin,
+  });
+  const profiles = [
+    p(ids.master, 'المشرفة العامة', '01000000001', 'admin', true),
+    p(ids.adminA, 'مشرفة الدفعة أ', '01000000002', 'admin'),
+    p(ids.adminAB, 'مشرفة أ و ب', '01000000003', 'admin'),
+    ...A_NAMES.map((n, i) => p(memberIdOf(i), n, `0101${String(1000000 + i * 7919).slice(-7)}`, 'member', false, !inactive.includes(memberIdOf(i)))),
+    p('u-b-1', 'سلمى من ب', '01099990001', 'member'),
+    p('u-b-2', 'ليلى من ب', '01099990002', 'member'),
+    p('u-c-1', 'ريم من ج', '01099990003', 'member'),
+  ];
+  const ms = (u, b, role) => ({ id: `bm-${u}-${b}`, batch_id: b, user_id: u, membership_role: role, joined_at: '2026-11-20T09:00:00Z', created_at: '2026-11-20T09:00:00Z' });
+  const tables = {
+    profiles,
+    batches: [
+      { id: ids.batchA, name: 'الدفعة أ', created_at: '2026-11-01T00:00:00Z', archived_at: null },
+      { id: ids.batchB, name: 'الدفعة ب', created_at: '2026-11-02T00:00:00Z', archived_at: null },
+      { id: ids.batchC, name: 'الدفعة ج', created_at: '2026-11-03T00:00:00Z', archived_at: null },
+    ],
+    cycles: [ids.cycleA, ids.cycleB, ids.cycleC].map((id, k) => ({
+      id, batch_id: [ids.batchA, ids.batchB, ids.batchC][k], cycle_number: 1, name: null, starts_on: START, status: 'active', ended_on: null, created_by: null, created_at: '2026-11-01T00:00:00Z',
+    })),
+    batch_memberships: [
+      ms(ids.adminA, ids.batchA, 'admin'), ms(ids.adminAB, ids.batchA, 'admin'), ms(ids.adminAB, ids.batchB, 'admin'),
+      ...A_NAMES.map((_, i) => ms(memberIdOf(i), ids.batchA, 'member')),
+      ms('u-b-1', ids.batchB, 'member'), ms('u-b-2', ids.batchB, 'member'), ms('u-c-1', ids.batchC, 'member'),
+    ],
+    program_track_segments: segments.map((s, k) => ({ id: `seg-${k}`, cycle_id: ids.cycleA, repetitions: null, effective_from_date: null, created_by_name_snapshot: 'مشرفة الدفعة أ', created_at: `2026-11-30T00:00:0${k}Z`, cancelled_at: null, ...s })),
+    tasmia_submissions: [],
+    review_confirmations: [],
+    group_rest_days: rest.map((d) => ({ id: `r-${d}`, cycle_id: ids.cycleA, rest_date: d, reason: 'راحة', created_by: ids.adminA, created_at: '2026-11-01T00:00:00Z' })),
+    program_pauses: [],
+    daily_thoughts: [],
+    peer_tests: [],
+    peer_test_attempts: [],
+    distant_review_assignments: [],
+    distant_review_completions: [],
+    notification_states: [],
+    admin_notification_batch_subscriptions: [],
+    admin_alert_dismissals: [],
+    voided_daily_records: [],
+    auto_elimination_config: config ? [{ id: true, ...config }] : [],
+    auto_elimination_checks: checks,
+    member_status_events: events,
+    auto_elimination_runs: [],
+  };
+  for (const [member, days] of Object.entries(tasmiaDays))
+    for (const d of days)
+      tables.tasmia_submissions.push({ id: `t-${member}-${d}`, cycle_id: ids.cycleA, user_id: member, listener_id: MARYAM, listener_name_snapshot: 'مريم أحمد', listener_changed_at: null, quarter_number: null, program_day: d, start_seq: null, end_seq: null, unit: null, quantity: null, notes: null, submitted_at: '2026-12-05T08:00:00Z' });
+  for (const [member, days] of Object.entries(reviewDays))
+    for (const d of days)
+      tables.review_confirmations.push({ id: `v-${member}-${d}`, cycle_id: ids.cycleA, user_id: member, program_day: d, start_quarter: null, end_quarter: null, confirmed_at: '2026-12-05T08:00:00Z' });
+  return { userId, tables };
+}
+
+const browser = await chromium.launch();
+async function open(w, { width = 1280, height = 900 } = {}) {
+  const context = await browser.newContext({ locale: 'ar-EG', viewport: { width, height }, timezoneId: 'Europe/London', hasTouch: width < 600 });
+  const page = await context.newPage();
+  page.on('pageerror', (e) => record('no page error', false, e.message));
+  page.on('console', (m) => m.type() === 'error' && record('no console error', false, m.text().slice(0, 200)));
+  await page.clock.install({ time: NOON });
+  await page.addInitScript((wd) => {
+    window.__E2E_WORLD__ = wd;
+    if (!sessionStorage.getItem('e2e.init')) {
+      localStorage.clear();
+      sessionStorage.setItem('e2e.init', '1');
+    }
+  }, w);
+  await page.goto(APP);
+  await page.waitForSelector('#notifications-button', { timeout: 20000 });
+  await page.waitForTimeout(400);
+  return { page, context };
+}
+const shot = async (page, name) => process.env.SCREENSHOT_DIR && page.screenshot({ path: `${process.env.SCREENSHOT_DIR}/${name}.png`, fullPage: false });
+const text = async (page, sel) => ((await page.locator(sel).count()) ? (await page.locator(sel).first().innerText()).trim() : '');
+const openMembers = async (page) => {
+  await page.getByRole('button', { name: /إدارة الأخوات/ }).click();
+  await page.waitForSelector('#members-list');
+};
+const sectionTop = (page, letter) =>
+  page.evaluate((l) => {
+    const h = [...document.querySelectorAll('[data-members-section]')].find((x) => x.dataset.membersSection === l);
+    return h ? Math.round(h.getBoundingClientRect().top) : null;
+  }, letter);
+const railButton = (page, letter) => page.locator(`#members-alphabet-rail [data-rail-section="${letter}"]`);
+
+const PAGE_SEGS = [
+  { track: 'tasmia', from_program_day: 1, mode: 'sequential', unit: 'page', quantity: 1, start_seq: 8 },
+  { track: 'revision', from_program_day: 1, mode: 'chunked', unit: 'page', quantity: 1, repetitions: 3, start_seq: 8 },
+];
+const days = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+
+try {
+  // ================================================================== 1. member: page mode + chunked revision
+  let { page, context } = await open(world({ userId: AISHA, segments: PAGE_SEGS, tasmiaDays: { [AISHA]: days(1, 9) }, reviewDays: { [AISHA]: days(1, 9) } }));
+  record('page mode: today\'s Tasmi\'a is «صفحة 11» (1 page a day from page 2)', (await text(page, '#tasmia-obligation-title')) === 'صفحة 11', await text(page, '#tasmia-obligation-title'));
+  const tCard = await text(page, '#tasmia-card');
+  record('page mode: exact start and stop shown (al-Baqarah 70 → first ayah of page 12)', tCard.includes('ابدأي من:') && tCard.includes('سورة البقرة - الآية 70') && tCard.includes('توقفي عند:'), tCard.slice(0, 400));
+  const rCard = await text(page, '#revision-card');
+  record('chunked revision: «صفحة 5 — التكرار 1 من 3»', (await text(page, '#revision-repetition')) === 'التكرار 1 من 3' && rCard.includes('صفحة 5'), rCard.slice(0, 300));
+  await shot(page, 'member-page-mode');
+  // Record today's Tasmi'a through the modal: the database (fake guard) stores page 11's range.
+  await page.click('#open-recitation-modal-btn');
+  record('recitation modal shows the obligation title', (await text(page, '#recitation-obligation-title')) === 'صفحة 11');
+  await page.selectOption('#listener-select', MARYAM);
+  await page.click('#submit-recitation-btn');
+  await page.waitForTimeout(600);
+  const stored = await page.evaluate(() => window.__e2e.world.tables.tasmia_submissions.find((r) => r.program_day === 10));
+  record('submit sends the program day; the range is the server\'s (page 11)', stored && stored.program_day === 10 && stored.unit === 'page' && stored.quarter_number === null, JSON.stringify(stored));
+  record('after recording: caught up for today', (await text(page, '#tasmia-card')).includes('مواكبة للخطة (صفحة 11)'));
+  await page.click('#open-revision-modal-btn');
+  const rModal = await text(page, '#revision-modal-title');
+  record('revision modal: chunk + repetition + one confirmation per day', rModal.includes('صفحة 5') && rModal.includes('التكرار 1 من 3') && rModal.includes('كل تأكيد يُحتسب تكرارًا واحدًا'), rModal);
+  await page.click('#submit-revision-btn');
+  await page.waitForTimeout(600);
+  const revs = await page.evaluate(() => window.__e2e.world.tables.review_confirmations.filter((r) => r.program_day === 10).length);
+  record('one confirmation row for today', revs === 1);
+  await context.close();
+
+  // several pages a day
+  ({ page, context } = await open(world({ userId: AISHA, segments: [{ ...PAGE_SEGS[0], quantity: 3 }], tasmiaDays: { [AISHA]: days(1, 9) }, reviewDays: { [AISHA]: days(1, 9) } })));
+  record('3 pages a day: «الصفحات 29–31»', (await text(page, '#tasmia-obligation-title')) === 'الصفحات 29–31', await text(page, '#tasmia-obligation-title'));
+  await context.close();
+
+  // quarter → page switch from today: the rest of the page that quarter 10 starts in (nothing skipped)
+  ({ page, context } = await open(world({
+    userId: AISHA,
+    segments: [{ track: 'tasmia', from_program_day: 1, mode: 'sequential', unit: 'quarter', quantity: 1, start_seq: 8 }, { track: 'tasmia', from_program_day: 10, mode: 'sequential', unit: 'page', quantity: 1, start_seq: 165 }],
+    tasmiaDays: { [AISHA]: days(1, 9) },
+  })));
+  const sw = await text(page, '#tasmia-obligation-title');
+  record('unit switch mid-cycle: today = «بقية الصفحة 24» (the tail of the page where quarter 10 starts)', sw === 'بقية الصفحة 24', sw);
+  await context.close();
+
+  // ================================================================== 2. automatic initial elimination (display)
+  const autoEvent = {
+    id: 'ev-1', user_id: ZAINAB, batch_id: ids.batchA, cycle_id: ids.cycleA, event_type: 'eliminated', source: 'automatic', reason_code: 'tasmia_misses',
+    reason_text: 'إقصاء مبدئي تلقائي: 3 أيام تسميع فائتة جديدة منذ السبت 5 ديسمبر 2026', program_date: '2026-12-08', details: {}, actor_name_snapshot: null, member_name_snapshot: 'زينب حامد', created_at: '2026-12-08T03:05:00Z',
+  };
+  const autoWorld = (userId) => world({
+    userId, segments: PAGE_SEGS, inactive: [ZAINAB], events: [autoEvent],
+    config: { enabled: true, effective_from: '2026-12-05', threshold: 3 },
+    tasmiaDays: { [HUDA]: days(1, 7) }, reviewDays: { [HUDA]: days(1, 9) },
+    checks: [{ user_id: HUDA, program_date: '2026-12-10', cycle_id: ids.cycleA, epoch_key: 'x', epoch_started_on: '2026-12-05', tasmia_debt: 2, revision_debt: 0, tasmia_allowance: 0, revision_allowance: 0, tasmia_new: 2, revision_new: 0, outcome: 'ok' }],
+  });
+  // (An eliminated member cannot open the dashboard — the app signs inactive accounts out; the login
+  // message carries the reason from her status history.)
+  ({ page, context } = await open(autoWorld(HUDA)));
+  record('member near the rule: «يوم فائت جديد آخر» badge and the 2 / 3 counter', (await page.locator('#auto-elimination-warning-badge').count()) === 1 && (await text(page, '#auto-elimination-counter')).includes('2 من 3'), await text(page, '#member-unified-delay-alert'));
+  await context.close();
+  ({ page, context } = await open(autoWorld(ids.adminA)));
+  await openMembers(page);
+  const hudaRow = await text(page, `#member-row-${HUDA}`);
+  record('admin directory: automatic-elimination progress per member (2/3)', hudaRow.includes('الإقصاء التلقائي: التسميع 2/3'), hudaRow);
+  await page.getByRole('button', { name: /الأعضاء المُقصَون/ }).click();
+  const zRow = await text(page, `#member-row-${ZAINAB}`);
+  record('excluded list: «إقصاء مبدئي تلقائي» with date and reason (not a deletion)', zRow.includes('إقصاء مبدئي تلقائي') && zRow.includes('3 أيام تسميع فائتة جديدة') && zRow.includes('إعادة تفعيل'), zRow);
+  await page.locator(`#member-row-${ZAINAB}`).getByRole('button', { name: /السجل/ }).click();
+  const hist = await text(page, '#elimination-history-list');
+  record('history modal: automatic vs manual badge, Cairo time', hist.includes('إقصاء مبدئي') && hist.includes('تلقائي'), hist);
+  await context.close();
+
+  // ================================================================== 3. admin settings card (Correction 2)
+  ({ page, context } = await open(world({ userId: ids.adminA })));
+  await page.getByRole('button', { name: /الإعدادات/ }).first().click();
+  await page.waitForSelector('#program-amounts-settings');
+  record('settings: current Tasmi\'a amount shown (legacy default: ربع واحد يوميًا)', (await text(page, '#current-tasmia-setting')).includes('ربع واحد يوميًا'));
+  await page.selectOption('#tasmia-unit', 'page');
+  await page.fill('#tasmia-quantity', '2');
+  await page.click('#save-tasmia-settings');
+  await page.waitForSelector('#pending-program-settings');
+  let pending = await text(page, '#pending-program-settings');
+  record('saved change starts on the NEXT program day (11 — Friday 11 December)', pending.includes('صفحتان يوميًا') && pending.includes('من يوم البرنامج 11') && pending.includes('11 ديسمبر'), pending);
+  // A rest day is added for 11 December: same program day, its displayed date moves to 12 December.
+  await page.evaluate(() => {
+    window.__e2e.world.tables.group_rest_days.push({ id: 'r-new', cycle_id: 'c-a', rest_date: '2026-12-11', reason: 'راحة', created_by: 'u-admin-a', created_at: '2026-12-10T10:00:00Z' });
+    window.__e2e.save();
+  });
+  await page.reload();
+  await page.waitForSelector('#notifications-button');
+  await page.getByRole('button', { name: /الإعدادات/ }).first().click();
+  await page.waitForSelector('#pending-program-settings');
+  pending = await text(page, '#pending-program-settings');
+  record('Correction 2: still program day 11, displayed date follows the calendar (12 December)', pending.includes('من يوم البرنامج 11') && pending.includes('12 ديسمبر') && !pending.includes('11 ديسمبر'), pending);
+  await shot(page, 'admin-settings');
+  await context.close();
+
+  // ================================================================== 4. members directory — master admin, desktop
+  ({ page, context } = await open(world({ userId: ids.master })));
+  await openMembers(page);
+  const scopeOptions = await page.locator('#members-scope option').allInnerTexts();
+  record('master: scope selector offers «كل المجموعات» and every batch', scopeOptions.includes('كل المجموعات') && ['الدفعة أ', 'الدفعة ب', 'الدفعة ج'].every((b) => scopeOptions.includes(b)), JSON.stringify(scopeOptions));
+  const firstNames = await page.locator('#members-list [id^="member-row-"] span.font-bold.text-sm').allInnerTexts();
+  record('Arabic alphabetical order: hamza forms of alef first, then ب …', firstNames[0] && ['أسماء يوسف', 'آمنة سعيد', 'إيمان خالد'].includes(firstNames[0]) && firstNames.indexOf('بشرى علي') > firstNames.indexOf('إيمان خالد'), firstNames.slice(0, 6).join(' | '));
+  const sectionsShown = await page.locator('[data-members-section]').evaluateAll((els) => els.map((e) => e.dataset.membersSection));
+  record('only non-empty sections rendered; Latin (A–Z) and # after ي', !sectionsShown.includes('ظ') && sectionsShown.indexOf('A–Z') > sectionsShown.indexOf('ي') && sectionsShown[sectionsShown.length - 1] === '#', sectionsShown.join(' '));
+  record('rail: all letters shown, empty ones disabled (ظ)', (await railButton(page, 'ظ').getAttribute('aria-disabled')) === 'true' && (await railButton(page, 'ق').getAttribute('aria-disabled')) === 'false');
+  // tap
+  await railButton(page, 'ق').click();
+  await page.waitForTimeout(900);
+  const qTop = await sectionTop(page, 'ق');
+  record('rail tap: jumps to section «ق» (near the top, below the sticky header)', qTop !== null && qTop >= 40 && qTop <= 160, String(qTop));
+  record('rail: active letter highlighted after the jump', (await railButton(page, 'ق').getAttribute('aria-current')) === 'true');
+  record('rail tap does not type into the search box', (await page.inputValue('#members-search')) === '');
+  // drag from ا down to ي
+  const a = await railButton(page, 'ا').boundingBox();
+  const y = await railButton(page, 'ي').boundingBox();
+  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+  await page.mouse.down();
+  for (let k = 1; k <= 10; k++) await page.mouse.move(a.x + a.width / 2, a.y + ((y.y - a.y) * k) / 10 + a.height / 2);
+  await page.mouse.up();
+  await page.waitForTimeout(500);
+  const yTop = await sectionTop(page, 'ي');
+  const atBottom = await page.evaluate(() => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4);
+  const yVisible = yTop !== null && yTop >= 40 && yTop < (await page.evaluate(() => window.innerHeight));
+  record('rail drag: following the finger to «ي» (at its section, or the page end when it cannot scroll further)', yVisible && ((yTop <= 200) || atBottom), `${yTop} bottom=${atBottom}`);
+  record('rail drag: «ي» highlighted', (await railButton(page, 'ي').getAttribute('aria-current')) === 'true');
+  await shot(page, 'directory-desktop');
+  // all batches
+  await page.selectOption('#members-scope', '__all__');
+  await page.waitForSelector('.member-batch-badge');
+  const allRows = await text(page, '#members-list');
+  record('«كل المجموعات»: members of every batch with their batch badge', allRows.includes('ريم من ج') && allRows.includes('سلمى من ب') && allRows.includes('الدفعة ج'), '');
+  // search normalization
+  const search = async (q) => {
+    await page.fill('#members-search', q);
+    await page.waitForTimeout(250);
+    return page.locator('#members-list [id^="member-row-"]').allInnerTexts();
+  };
+  let res = await search('عايشه');
+  record('search: «عايشه» finds «عائشة محمد» (hamza / ta marbuta)', res.length === 1 && res[0].includes('عائشة محمد'), res.join(' / '));
+  res = await search('امنه');
+  record('search: «امنه» finds «آمنة سعيد» (alef madda)', res.some((r) => r.includes('آمنة سعيد')));
+  res = await search('هبةالله');
+  record('search: «هبةالله» finds «هبة الله فتحي» (spaces ignored)', res.length === 1 && res[0].includes('هبة الله'));
+  res = await search('علي خديجة');
+  record('search: words in any order', res.length === 1 && res[0].includes('خديجة علي'));
+  res = await search('مِرْيَم');
+  record('search: diacritics ignored', res.some((r) => r.includes('مريم أحمد')));
+  res = await search('sarah');
+  record('search: Latin names, case-insensitive', res.length === 1 && res[0].includes('Sarah Adams'));
+  res = await search('٠١٠٩٩٩٩٠٠٠٣');
+  record('search: phone with Arabic-Indic digits (master sees member phones)', res.length === 1 && res[0].includes('ريم من ج'), res.join(' / '));
+  const railAfterSearch = await railButton(page, 'ر').getAttribute('aria-disabled');
+  record('rail follows the filtered list (only «ر» available)', railAfterSearch === 'false' && (await railButton(page, 'ا').getAttribute('aria-disabled')) === 'true');
+  await context.close();
+
+  // ================================================================== 5. scope permissions in the UI
+  ({ page, context } = await open(world({ userId: ids.adminA })));
+  await openMembers(page);
+  record('single-batch admin: no all-batches scope', (await page.locator('#members-scope').count()) === 0 && !(await text(page, '#members-list')).includes('سلمى من ب'));
+  await context.close();
+  ({ page, context } = await open(world({ userId: ids.adminAB })));
+  await openMembers(page);
+  const abOptions = await page.locator('#members-scope option').allInnerTexts();
+  record('multi-batch admin: «كل دفعاتي» + her two batches only (no batch ج)', abOptions.includes('كل دفعاتي') && !abOptions.includes('كل المجموعات') && !abOptions.includes('الدفعة ج'), JSON.stringify(abOptions));
+  await page.selectOption('#members-scope', '__all__');
+  await page.waitForSelector('.member-batch-badge');
+  const ab = await text(page, '#members-list');
+  record('«كل دفعاتي»: batches أ and ب only — never another batch\'s members', ab.includes('سلمى من ب') && !ab.includes('ريم من ج'), '');
+  await context.close();
+
+  // ================================================================== 6. mobile layout
+  ({ page, context } = await open(world({ userId: ids.master }), { width: 375, height: 760 }));
+  await openMembers(page);
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  record('mobile: no horizontal page scroll', overflow <= 1, String(overflow));
+  const rail = await page.locator('#members-alphabet-rail').boundingBox();
+  const list = await page.locator('#members-list').boundingBox();
+  record('mobile: the rail is on the right and does not cover member cards', rail && list && rail.x >= list.x + list.width - 1, JSON.stringify({ rail, list }));
+  record('mobile: the rail is narrow (≤ 28px)', rail.width <= 28, String(rail.width));
+  const letterH = await railButton(page, 'م').boundingBox();
+  record('mobile: letters keep a usable height (≥ 14px)', letterH.height >= 14, String(letterH.height));
+  await railButton(page, 'م').tap();
+  await page.waitForTimeout(900);
+  const mTop = await sectionTop(page, 'م');
+  record('mobile: tapping «م» jumps to its section', mTop !== null && mTop >= 30 && mTop <= 200, String(mTop));
+  const card = await page.locator(`#member-row-${MARYAM}`).boundingBox();
+  record('mobile: member rows are cards (full list width, no table)', card.width >= list.width - 2 && (await page.locator('#members-list table').count()) === 0, JSON.stringify(card));
+  await shot(page, 'directory-mobile');
+  await context.close();
+} catch (e) {
+  record('feature E2E run completed', false, e.stack || String(e));
+} finally {
+  await browser.close();
+}
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+process.exitCode = failed.length ? 1 : 0;

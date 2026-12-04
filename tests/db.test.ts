@@ -105,10 +105,19 @@ async function seed(q: PGlite, today: string) {
 
 const TABLES = ['profiles', 'batches', 'batch_memberships', 'cycles', 'group_rest_days', 'program_pauses', 'tasmia_submissions',
   'review_confirmations', 'peer_tests', 'peer_test_attempts', 'daily_thoughts', 'batch_membership_transfers'];
+// Columns added by the daily-amounts migrations (NULL on every existing row): compared by value.
+const ADDED_COLUMNS = ['program_day', 'start_seq', 'end_seq', 'unit', 'quantity', 'mode', 'chunk_no', 'repetition_no', 'repetitions'];
 async function snapshot(q: PGlite) {
   const out: Record<string, string> = {};
   for (const t of TABLES)
-    out[t] = (await q.query(`select count(*)::text || ':' || coalesce(md5(string_agg(x::text, '|' order by x::text)), '') h from public.${t} x`)).rows[0] as any;
+    out[t] = (await q.query(`select count(*)::text || ':' || coalesce(md5(string_agg(r::text, '|' order by r::text)), '') h from (select to_jsonb(x) - $1::text[] as r from public.${t} x) y`, [ADDED_COLUMNS])).rows[0] as any;
+  // …and the added columns stay NULL on every existing row (history is not rewritten).
+  for (const t of ['tasmia_submissions', 'review_confirmations'])
+    out[`${t}:added-non-null`] = (await q.query(
+      `select count(*)::text as h from public.${t} x
+       where exists (select 1 from jsonb_each(to_jsonb(x)) e where e.key = any($1::text[]) and e.value <> 'null'::jsonb)`,
+      [ADDED_COLUMNS]
+    )).rows[0] as any;
   return out;
 }
 
@@ -635,8 +644,11 @@ test('same-day: on the next program day the same quarter and review can be submi
     await addTasmia(id.m1, CANCELLED);
     await addReview(id.m1, CANCELLED);
     const r = await createToday(CANCELLED);
-    // The program date moves on: the assignment now lies in the past.
+    // The program date moves on: the assignment now lies in the past. (The clock cannot move in this
+    // test, so the calendar moves instead: the cycle starts one day earlier, so today is program day
+    // CANCELLED again — the database now refuses obligations of days that have not arrived.)
     await db.query('update distant_review_assignments set review_date=$2 where id=$1', [r.assignment.id, addDays(TODAY, -1)]);
+    await db.query('update cycles set starts_on = starts_on - 1 where id=$1', [id.cycleA]);
     await become(id.m1);
     await db.query('insert into tasmia_submissions(cycle_id, user_id, listener_id, quarter_number, listener_name_snapshot) values ($1,$2,$3,$4,$5)', [id.cycleA, id.m1, id.m2, CANCELLED, 'x']);
     await db.query('insert into review_confirmations(cycle_id, user_id, program_day, start_quarter, end_quarter) values ($1,$2,$3,1,$3)', [id.cycleA, id.m1, CANCELLED]);

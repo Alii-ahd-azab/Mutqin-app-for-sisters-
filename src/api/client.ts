@@ -19,6 +19,11 @@ import {
   DistantReviewCompletion,
   DistantReviewInput,
   VoidedDailyRecord,
+  DirectoryMember,
+  ProgramSettingsInput,
+  EliminationCheckRow,
+  EliminationConfig,
+  MemberStatusEventRow,
 } from '../types';
 
 import { supabase } from '../lib/supabase';
@@ -30,7 +35,11 @@ import {
   getActiveCycleDates,
   buildProgramSettings,
   revisionDateForProgramDay,
+  mapTrackSegments,
+  TRACK_SEGMENT_COLUMNS,
+  type TrackSegmentRow,
 } from '../lib/calculations';
+import { legacyQuarterRange, quarterOfSeq, quarterStartSeq } from '../../supabase/functions/_shared/logic/quranPositions.ts';
 
 import {
   buildBatchAdminAlerts,
@@ -153,7 +162,14 @@ type RecitationRow = {
   listener_name_snapshot: string | null;
   // set when the member used her one listener correction
   listener_changed_at: string | null;
-  quarter_number: number;
+  // Legacy rows: the quarter = program day. New rows: set only when the day's obligation is exactly that quarter.
+  quarter_number: number | null;
+  // The obligation (program day) and its server-computed Qur'an range (NULL on legacy rows).
+  program_day: number | null;
+  start_seq: number | null;
+  end_seq: number | null;
+  unit: 'quarter' | 'page' | null;
+  quantity: number | null;
   notes: string | null;
   submitted_at: string;
 };
@@ -163,8 +179,17 @@ type RevisionRow = {
   cycle_id: string;
   user_id: string;
   program_day: number;
-  start_quarter: number;
-  end_quarter: number;
+  // Legacy columns (NULL when the range is not made of whole quarters).
+  start_quarter: number | null;
+  end_quarter: number | null;
+  // Server-computed range and chunk repetition (NULL on legacy rows).
+  start_seq: number | null;
+  end_seq: number | null;
+  unit: 'quarter' | 'page' | null;
+  mode: 'trailing' | 'chunked' | null;
+  chunk_no: number | null;
+  repetition_no: number | null;
+  repetitions: number | null;
   confirmed_at: string;
 };
 
@@ -189,6 +214,11 @@ type VoidedRecordRow = {
   program_date: string;
   start_quarter: number | null;
   end_quarter: number | null;
+  start_seq: number | null;
+  end_seq: number | null;
+  unit: 'quarter' | 'page' | null;
+  repetition_no: number | null;
+  repetitions: number | null;
   listener_name_snapshot: string | null;
   notes: string | null;
   voided_at: string;
@@ -631,18 +661,43 @@ async function getPauseRows(
 
 
 
+/*
+ * The cycle's daily-amount settings (program_track_segments, every
+ * row including cancelled ones: the history is shown to admins).
+ */
+async function getTrackSegmentRows(
+  cycleId: string
+): Promise<TrackSegmentRow[]> {
+  const { data, error } = await supabase
+    .from('program_track_segments')
+    .select(TRACK_SEGMENT_COLUMNS)
+    .eq('cycle_id', cycleId)
+    .order('from_program_day', {
+      ascending: true,
+    });
+
+  if (error) {
+    throw error;
+  }
+
+  return (data || []) as TrackSegmentRow[];
+}
+
+
 function buildSettings(
   cycle: CycleRow,
   pauses: PauseRow[],
   distantReviewDates: string[],
   latestThought?: ThoughtRow | null,
-  publisherName?: string
+  publisherName?: string,
+  segmentRows: TrackSegmentRow[] = []
 ): GroupSettings {
   return {
     ...buildProgramSettings(
       cycle,
       pauses,
-      distantReviewDates
+      distantReviewDates,
+      mapTrackSegments(segmentRows)
     ),
     daily_thought: latestThought?.content_html || '',
     daily_thought_updated_at:
@@ -796,7 +851,7 @@ async function getVoidedRecords(
       supabase
         .from('voided_daily_records')
         .select(
-          'id, kind, user_id, program_day, program_date, start_quarter, end_quarter, listener_name_snapshot, notes, voided_at'
+          'id, kind, user_id, program_day, program_date, start_quarter, end_quarter, start_seq, end_seq, unit, repetition_no, repetitions, listener_name_snapshot, notes, voided_at'
         )
         .eq('cycle_id', cycleId)
         .order('voided_at', {
@@ -818,6 +873,17 @@ async function getVoidedRecords(
         row.start_quarter ?? undefined,
       review_end_quarter:
         row.end_quarter ?? undefined,
+      // Legacy Tasmi'a rows: the quarter of the cancelled day; legacy reviews: their quarters.
+      ...(row.start_seq != null && row.end_seq != null
+        ? { start_seq: row.start_seq, end_seq: row.end_seq }
+        : row.kind === 'tasmia'
+        ? { start_seq: legacyQuarterRange(row.program_day)[0], end_seq: legacyQuarterRange(row.program_day)[1] }
+        : row.start_quarter && row.end_quarter
+        ? { start_seq: quarterStartSeq(row.start_quarter), end_seq: quarterStartSeq(row.end_quarter + 1) }
+        : {}),
+      unit: row.unit ?? 'quarter',
+      repetition_no: row.repetition_no ?? undefined,
+      repetitions: row.repetitions ?? undefined,
       listener_name:
         row.listener_name_snapshot || undefined,
       notes: row.notes || undefined,
@@ -859,11 +925,12 @@ async function getProgramState(
   const cycle =
     await getActiveCycle(batchId);
 
-  const [restRows, pauseRows, distantRows] =
+  const [restRows, pauseRows, distantRows, segmentRows] =
     await Promise.all([
       getRestDayRows(cycle.id),
       getPauseRows(cycle.id),
       getDistantReviewRows(batchId),
+      getTrackSegmentRows(cycle.id),
     ]);
 
   const settings = buildSettings(
@@ -872,7 +939,10 @@ async function getProgramState(
     cycleDistantDates(
       distantRows,
       cycle.id
-    )
+    ),
+    null,
+    undefined,
+    segmentRows
   );
 
   const restDays = mapRestDays(
@@ -904,6 +974,11 @@ async function getRecitationRows(
         listener_name_snapshot,
         listener_changed_at,
         quarter_number,
+        program_day,
+        start_seq,
+        end_seq,
+        unit,
+        quantity,
         notes,
         submitted_at
         `
@@ -957,7 +1032,18 @@ function mapRecitations(
       listener_changed_at:
         row.listener_changed_at || undefined,
       quarter_number:
-        row.quarter_number,
+        row.quarter_number ?? 0,
+      // The obligation it fulfils; legacy rows: quarter = program day, range = that quarter.
+      program_day:
+        row.program_day ?? row.quarter_number ?? undefined,
+      start_seq:
+        row.start_seq ?? (row.quarter_number ? legacyQuarterRange(row.quarter_number)[0] : undefined),
+      end_seq:
+        row.end_seq ?? (row.quarter_number ? legacyQuarterRange(row.quarter_number)[1] : undefined),
+      unit:
+        row.unit ?? 'quarter',
+      quantity:
+        row.quantity ?? 1,
       cycle_number:
         cycle.cycle_number,
       date:
@@ -989,6 +1075,13 @@ async function getRevisionRows(
         program_day,
         start_quarter,
         end_quarter,
+        start_seq,
+        end_seq,
+        unit,
+        mode,
+        chunk_no,
+        repetition_no,
+        repetitions,
         confirmed_at
         `
       )
@@ -1041,9 +1134,26 @@ function mapRevisions(
       cycle_number:
         cycle.cycle_number,
       review_start_quarter:
-        row.start_quarter,
+        row.start_quarter ?? (row.start_seq ? Math.max(1, quarterOfSeq(row.start_seq)) : 0),
       review_end_quarter:
-        row.end_quarter,
+        row.end_quarter ?? (row.end_seq ? Math.min(240, quarterOfSeq(row.end_seq - 1)) : 0),
+      program_day:
+        row.program_day,
+      // Legacy rows: the range of their quarters.
+      start_seq:
+        row.start_seq ?? (row.start_quarter ? quarterStartSeq(row.start_quarter) : undefined),
+      end_seq:
+        row.end_seq ?? (row.end_quarter ? quarterStartSeq(row.end_quarter + 1) : undefined),
+      unit:
+        row.unit ?? 'quarter',
+      mode:
+        row.mode ?? 'trailing',
+      chunk_no:
+        row.chunk_no ?? undefined,
+      repetition_no:
+        row.repetition_no ?? undefined,
+      repetitions:
+        row.repetitions ?? undefined,
       created_at:
         row.confirmed_at,
     };
@@ -1099,6 +1209,75 @@ async function getPeerTestAttemptsForTests(
 
 
 /*
+ * Automatic initial elimination data of one batch's members (RLS: a
+ * member reads her own, an admin her managed batches'): the rule's
+ * settings, each member's latest daily check (her allowance) and the
+ * elimination / restoration history. Never fails the dashboard.
+ */
+const CHECK_COLUMNS =
+  'user_id, program_date, cycle_id, epoch_key, epoch_started_on, tasmia_debt, revision_debt, tasmia_allowance, revision_allowance, tasmia_new, revision_new, outcome';
+const EVENT_COLUMNS =
+  'id, user_id, batch_id, cycle_id, event_type, source, reason_code, reason_text, program_date, details, actor_name_snapshot, member_name_snapshot, created_at';
+
+async function getEliminationData(
+  cycleId: string,
+  userIds: string[]
+): Promise<{
+  config: EliminationConfig | null;
+  checks: EliminationCheckRow[];
+  events: MemberStatusEventRow[];
+}> {
+  try {
+    const [config, checks] = await Promise.all([
+      supabase
+        .from('auto_elimination_config')
+        .select('enabled, effective_from, threshold')
+        .maybeSingle(),
+      fetchAllRows<EliminationCheckRow>((from, to) =>
+        supabase
+          .from('auto_elimination_checks')
+          .select(CHECK_COLUMNS)
+          .eq('cycle_id', cycleId)
+          .order('program_date', { ascending: false })
+          .order('user_id', { ascending: true })
+          .range(from, to)
+      ),
+    ]);
+
+    const latest = new Map<string, EliminationCheckRow>();
+    for (const c of checks) {
+      if (!latest.has(c.user_id)) latest.set(c.user_id, c);
+    }
+
+    const events: MemberStatusEventRow[] = [];
+    for (let i = 0; i < userIds.length; i += 100) {
+      const ids = userIds.slice(i, i + 100);
+      events.push(
+        ...(await fetchAllRows<MemberStatusEventRow>((from, to) =>
+          supabase
+            .from('member_status_events')
+            .select(EVENT_COLUMNS)
+            .in('user_id', ids)
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: true })
+            .range(from, to)
+        ))
+      );
+    }
+
+    return {
+      config: (config.data as EliminationConfig | null) ?? null,
+      checks: [...latest.values()],
+      events,
+    };
+  } catch (error) {
+    console.warn('elimination data', error);
+    return { config: null, checks: [], events: [] };
+  }
+}
+
+
+/*
  * Loads everything one batch's
  * dashboard needs, in a single pass.
  */
@@ -1121,6 +1300,8 @@ async function buildBootstrap(
     peerTests,
     distantRows,
     voidedRecords,
+    segmentRows,
+    elimination,
   ] = await Promise.all([
     getRestDayRows(cycle.id),
     getPauseRows(cycle.id),
@@ -1130,6 +1311,11 @@ async function buildBootstrap(
     getPeerTestsForCycle(cycle.id),
     getDistantReviewRows(batchId),
     getVoidedRecords(cycle.id),
+    getTrackSegmentRows(cycle.id),
+    getEliminationData(
+      cycle.id,
+      users.filter((u) => u.role === 'member').map((u) => u.id)
+    ),
   ]);
 
   const [peerTestAttempts, distantCompletionRows] =
@@ -1165,7 +1351,8 @@ async function buildBootstrap(
         cycle.id
       ),
       latestThought,
-      publisherName
+      publisherName,
+      segmentRows
     );
 
   const restDays =
@@ -1234,6 +1421,12 @@ async function buildBootstrap(
         names
       ),
     voidedRecords,
+    autoEliminationConfig:
+      elimination.config,
+    eliminationChecks:
+      elimination.checks,
+    statusEvents:
+      elimination.events,
   };
 }
 
@@ -1480,7 +1673,8 @@ export const api = {
   async recordRecitation(
     batchId: string,
     payload: {
-      quarter_number: number;
+      // The obligation (program day) recited; the database computes its Qur'an range.
+      program_day: number;
       listener_id: string;
       notes?: string;
       date?: string;
@@ -1510,8 +1704,8 @@ export const api = {
             user.id,
           listener_id:
             payload.listener_id,
-          quarter_number:
-            payload.quarter_number,
+          program_day:
+            payload.program_day,
           notes:
             payload.notes || null,
         });
@@ -1521,7 +1715,7 @@ export const api = {
         error.code === '23505'
       ) {
         throw new Error(
-          'تم تسجيل هذا الربع من قبل'
+          'تم تسجيل ورد هذا اليوم من قبل'
         );
       }
 
@@ -1666,21 +1860,11 @@ export const api = {
       );
     }
 
-    const endQuarter =
-      Math.min(
-        240,
-        programDay
-      );
-
-    const startQuarter =
-      Math.max(
-        1,
-        endQuarter -
-          program.settings
-            .review_window +
-          1
-      );
-
+    /*
+     * The database computes the day's range (trailing window or
+     * chunk + repetition) from the cycle's settings; the unique key
+     * (cycle, member, program day) makes a second press a no-op error.
+     */
     const {
       error,
     } =
@@ -1695,10 +1879,6 @@ export const api = {
             user.id,
           program_day:
             programDay,
-          start_quarter:
-            startQuarter,
-          end_quarter:
-            endQuarter,
         });
 
     if (error) {
@@ -1822,6 +2002,154 @@ export const api = {
       },
       'تعذر تحديث الحساب. حاول مرة أخرى.'
     );
+  },
+
+
+  /*
+   * Daily amounts (مقادير الورد اليومي) of a batch's active cycle.
+   * The database decides the program day the change starts on.
+   */
+  async adminSaveProgramSettings(
+    payload: ProgramSettingsInput
+  ): Promise<{ message: string; result: any }> {
+    return invokeFunction(
+      'admin-actions',
+      {
+        action: 'program-settings-save',
+        ...payload,
+      },
+      'تعذر حفظ إعدادات المقدار اليومي'
+    );
+  },
+
+
+  async adminCancelProgramSettings(
+    batchId: string,
+    segmentId: string
+  ): Promise<{ message: string }> {
+    return invokeFunction(
+      'admin-actions',
+      {
+        action: 'program-settings-cancel',
+        batch_id: requireBatchId(batchId),
+        segment_id: segmentId,
+      },
+      'تعذر إلغاء التغيير المجدول'
+    );
+  },
+
+
+  // Master admins: switch the automatic initial elimination on/off (first program date).
+  async adminConfigureAutoElimination(
+    enabled: boolean,
+    effectiveFrom?: string | null
+  ): Promise<{ message: string; config: EliminationConfig }> {
+    return invokeFunction(
+      'admin-actions',
+      {
+        action: 'auto-elimination-configure',
+        enabled,
+        effective_from: effectiveFrom ?? null,
+      },
+      'تعذر حفظ إعداد الإقصاء التلقائي'
+    );
+  },
+
+
+  // The latest scheduled runs of the automatic elimination (admins; monitoring).
+  async getAutoEliminationRuns(
+    limit = 5
+  ): Promise<
+    {
+      id: string;
+      started_at: string;
+      finished_at: string | null;
+      program_date: string;
+      status: string;
+      evaluated: number;
+      eliminated: number;
+      stale: number;
+    }[]
+  > {
+    const { data, error } = await supabase
+      .from('auto_elimination_runs')
+      .select('id, started_at, finished_at, program_date, status, evaluated, eliminated, stale')
+      .order('started_at', { ascending: false })
+      .limit(limit);
+
+    if (error) {
+      console.warn('auto elimination runs', error);
+      return [];
+    }
+
+    return data || [];
+  },
+
+
+  /*
+   * The admins' member directory: every MEMBER of every batch the
+   * caller may see, with the batch name embedded (one request per
+   * 1000 members, no per-batch lookups). Row Level Security decides
+   * the scope: a master admin gets all batches, a batch admin only
+   * the batches she manages — the scope selector in the UI is a
+   * filter on these rows, never a permission.
+   */
+  // One member's elimination / restoration history (RLS: her own, or a member of a managed batch).
+  async getMemberStatusEvents(
+    userId: string
+  ): Promise<MemberStatusEventRow[]> {
+    const { data, error } = await supabase
+      .from('member_status_events')
+      .select(EVENT_COLUMNS)
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      throw error;
+    }
+
+    return (data || []) as MemberStatusEventRow[];
+  },
+
+
+  async getMemberDirectory(): Promise<DirectoryMember[]> {
+    const rows = await fetchAllRows<{
+      batch_id: string;
+      joined_at: string;
+      batch: { id: string; name: string; archived_at: string | null } | null;
+      profile: ProfileRow | null;
+    }>((from, to) =>
+      supabase
+        .from('batch_memberships')
+        .select(
+          `batch_id, joined_at, batch:batches!inner(id, name, archived_at), profile:profiles!batch_memberships_user_id_fkey(${PROFILE_COLUMNS})`
+        )
+        .eq('membership_role', 'member')
+        .is('batch.archived_at', null)
+        .order('batch_id', { ascending: true })
+        .order('user_id', { ascending: true })
+        .range(from, to)
+    );
+
+    const out: DirectoryMember[] = [];
+
+    for (const row of rows) {
+      if (!row.profile || !row.batch || row.batch.archived_at) {
+        continue;
+      }
+
+      out.push({
+        user: {
+          ...mapProfile(row.profile),
+          batch_joined_at: row.joined_at,
+        },
+        batchId: row.batch_id,
+        batchName: row.batch.name,
+        joinedAt: row.joined_at,
+      });
+    }
+
+    return out;
   },
 
 

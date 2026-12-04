@@ -1,6 +1,12 @@
 // Core program types shared by the web app (src/) and the Edge Functions.
 // Pure TypeScript only: this file is bundled by both Vite and Deno.
 
+import type { Obligation, TrackSegment } from './programPlan.ts';
+import type { QuranUnit } from './quranPositions.ts';
+
+export type { Obligation, TrackSegment, TrackKind, TrackMode } from './programPlan.ts';
+export type { QuranUnit } from './quranPositions.ts';
+
 export type UserRole = 'member' | 'admin';
 
 export interface User {
@@ -32,6 +38,9 @@ export interface GroupSettings {
   pause_periods?: { from: string; until: string | null }[];
   // «المراجعة البعيدة» dates of the cycle: non-program days for the normal calendar (like rest days).
   distant_review_dates?: string[];
+  // Daily-amount settings of the cycle (public.program_track_segments), keyed by program day.
+  // Absent: the legacy plan (1 quarter a day; revision = the last 8 quarters).
+  track_segments?: TrackSegment[];
   daily_thought?: string; // HTML formatted thought of the day
   daily_thought_updated_at?: string; // ISO date string
   daily_thought_updated_by?: string; // Admin display name
@@ -80,6 +89,12 @@ export interface VoidedDailyRecord {
   date: string; // YYYY-MM-DD (the program date that was converted)
   review_start_quarter?: number;
   review_end_quarter?: number;
+  // Canonical range (rows voided after the daily-amounts migration)
+  start_seq?: number;
+  end_seq?: number;
+  unit?: QuranUnit;
+  repetition_no?: number;
+  repetitions?: number;
   listener_name?: string;
   notes?: string;
   voided_at: string;
@@ -93,7 +108,15 @@ export interface RecitationLog {
   listener_name?: string;
   // set once the member used her one listener correction
   listener_changed_at?: string;
+  // Legacy quarter number: on legacy rows (and new rows whose obligation is exactly quarter = day) it
+  // equals the program day; 0 when the obligation is not a whole legacy quarter.
   quarter_number: number;
+  // The obligation (program day) this submission fulfils and its canonical range [start_seq, end_seq).
+  program_day?: number;
+  start_seq?: number;
+  end_seq?: number;
+  unit?: QuranUnit;
+  quantity?: number;
   cycle_number: number;
   date: string; // YYYY-MM-DD
   notes?: string;
@@ -111,6 +134,15 @@ export interface RevisionLog {
   cycle_number: number;
   review_start_quarter: number;
   review_end_quarter: number;
+  // The program day confirmed and its server-computed range / chunk repetition.
+  program_day?: number;
+  start_seq?: number;
+  end_seq?: number;
+  unit?: QuranUnit;
+  mode?: 'trailing' | 'chunked';
+  chunk_no?: number;
+  repetition_no?: number;
+  repetitions?: number;
   notes?: string;
   created_at: string;
 }
@@ -137,4 +169,9 @@ export interface CycleInfo {
   start_date: string;
   current_cycle_number: number;
   today_date: string;
+  // Program days with a Tasmi'a obligation in this cycle (240 in the legacy plan).
+  total_program_days?: number;
+  // The batch's obligations of today's program day (the last active day on a non-program day).
+  tasmia_today?: Obligation | null;
+  revision_today?: Obligation | null;
 }

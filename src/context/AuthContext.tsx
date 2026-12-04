@@ -184,10 +184,29 @@ export function AuthProvider({
       );
 
       if (!userProfile.active) {
+        // An initially eliminated member is told when and why (her own status history; RLS: own rows).
+        let reason = '';
+        if (userProfile.role === 'member') {
+          try {
+            const { data: ev } = await supabase
+              .from('member_status_events')
+              .select('source, program_date, reason_text, event_type')
+              .eq('user_id', data.user.id)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            if (ev && ev.event_type === 'eliminated') {
+              reason = ` — ${ev.source === 'automatic' ? 'إقصاء مبدئي تلقائي' : 'إقصاء مبدئي من المشرفة'} بتاريخ ${ev.program_date}${ev.reason_text ? `: ${ev.reason_text}` : ''}. تواصلي مع مشرفة الدفعة لإعادة التفعيل.`;
+            }
+          } catch {
+            // the reason is a courtesy; the account stays inactive either way
+          }
+        }
+
         await supabase.auth.signOut();
 
         return {
-          error: 'هذا الحساب غير نشط',
+          error: `هذا الحساب غير نشط${reason}`,
         };
       }
 

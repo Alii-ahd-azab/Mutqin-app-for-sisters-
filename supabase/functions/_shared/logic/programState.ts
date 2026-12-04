@@ -1,8 +1,71 @@
 // Program state helpers shared by the web app and the Edge Functions.
 // Pure TypeScript only (bundled by both Vite and Deno).
 
-import type { GroupSettings } from './programTypes.ts';
-import { programDate } from './programDate.ts';
+import type { GroupSettings, RestDay, TrackSegment } from './programTypes.ts';
+import { addDays, programDate } from './programDate.ts';
+
+/** A public.program_track_segments row as read by the app / Edge Functions. */
+export interface TrackSegmentRow {
+  id: string;
+  cycle_id: string;
+  track: 'tasmia' | 'revision';
+  from_program_day: number;
+  mode: 'sequential' | 'trailing' | 'chunked';
+  unit: 'quarter' | 'page';
+  quantity: number;
+  repetitions: number | null;
+  start_seq: number | null;
+  effective_from_date: string | null;
+  created_by_name_snapshot: string | null;
+  created_at: string;
+  cancelled_at: string | null;
+}
+
+export const TRACK_SEGMENT_COLUMNS =
+  'id, cycle_id, track, from_program_day, mode, unit, quantity, repetitions, start_seq, effective_from_date, created_by_name_snapshot, created_at, cancelled_at';
+
+export function mapTrackSegments(rows: TrackSegmentRow[]): TrackSegment[] {
+  return rows.map((r) => ({
+    id: r.id,
+    track: r.track,
+    from_program_day: r.from_program_day,
+    mode: r.mode,
+    unit: r.unit,
+    quantity: r.quantity,
+    repetitions: r.repetitions,
+    start_seq: r.start_seq,
+    cancelled_at: r.cancelled_at,
+    created_at: r.created_at,
+    created_by_name: r.created_by_name_snapshot,
+    effective_from_date: r.effective_from_date,
+  }));
+}
+
+/**
+ * The calendar date program day N falls on with the CURRENT calendar (rest days, pauses, «المراجعة
+ * البعيدة» days), extending past today assuming no further non-program day is added. This — never a
+ * stored date — is what the admin sees for a future setting: a rest day inserted later moves it.
+ */
+export function dateOfProgramDay(
+  settings: GroupSettings,
+  restDays: RestDay[],
+  day: number
+): string | null {
+  if (day < 1 || !settings.start_date) return null;
+  const rest = new Set([...restDays.map((r) => r.date), ...(settings.distant_review_dates || [])]);
+  const paused = (d: string) =>
+    (settings.pause_periods || []).some((p) => d >= p.from && (p.until === null || d < p.until));
+  let count = 0;
+  let d = settings.start_date;
+  for (let i = 0; i < 4000; i++) {
+    if (!rest.has(d) && !paused(d)) {
+      count++;
+      if (count === day) return d;
+    }
+    d = addDays(d, 1);
+  }
+  return null;
+}
 
 export interface ProgramCycleRow {
   id: string;
@@ -50,7 +113,9 @@ export function dayDifference(
 export function buildProgramSettings(
   cycle: ProgramCycleRow,
   pauses: ProgramPauseRow[],
-  distantReviewDates: string[] = []
+  distantReviewDates: string[] = [],
+  // The cycle's daily-amount settings (absent: the legacy plan).
+  trackSegments?: TrackSegment[] | null
 ): GroupSettings {
   const currentPause =
     pauses.find(
@@ -88,6 +153,9 @@ export function buildProgramSettings(
     distant_review_dates: [
       ...distantReviewDates,
     ].sort(),
+    ...(trackSegments && trackSegments.length > 0
+      ? { track_segments: trackSegments }
+      : {}),
   };
 }
 
