@@ -357,6 +357,8 @@ function saveProgramSettings(body: any, batchId: string, today: string) {
 
 /** Same rules as public.auto_elimination_configure (tests/auto-elimination-db.test.ts covers the real one). */
 function configureAutoElimination(body: any, today: string) {
+  // Request log (in memory, per page): lets a scenario check that one click sent exactly one request.
+  (w.__e2e.configureCalls ||= []).push(JSON.parse(JSON.stringify(body)));
   const fail = (error: string) => ({ data: { error }, error: null });
   if (!isMaster()) return fail('هذا الإجراء متاح للمشرفة العامة فقط');
   if (!table('batches').some((b) => b.id === body.batch_id && !b.archived_at)) return fail('الدفعة غير موجودة أو مؤرشفة');
@@ -371,18 +373,19 @@ function configureAutoElimination(body: any, today: string) {
   if (enabled && !old?.enabled && body.effective_from < today) return fail('لا يمكن أن يبدأ احتساب التقصير بتاريخ ماضٍ');
   if (old && old.enabled === enabled && old.effective_from === from && old.threshold === threshold)
     return { data: { success: true, changed: false, config: old, message: 'لا تغيير: هذه هي إعدادات الدفعة الحالية' }, error: null };
+  const previous = old ? { ...old } : null; // the state before this change (as the real RPC returns it)
   const row = old ?? { batch_id: body.batch_id };
   Object.assign(row, { enabled, effective_from: from, threshold, updated_at: new Date().toISOString(), updated_by: uid() });
   if (!old) rows.push(row);
   save();
-  const message = enabled && !old?.enabled
+  const message = enabled && !previous?.enabled
     ? 'تم تفعيل الإقصاء المبدئي التلقائي لهذه الدفعة'
     : enabled
     ? 'تم حفظ إعدادات الإقصاء التلقائي لهذه الدفعة، وتُطبَّق من الفحص التالي'
-    : old?.enabled
+    : previous?.enabled
     ? 'تم إيقاف الإقصاء المبدئي التلقائي لهذه الدفعة؛ لم يُحذف السجل ولم تُعَد أي عضوة'
     : 'تم حفظ الإعدادات؛ الإقصاء التلقائي ما زال متوقفًا لهذه الدفعة';
-  return { data: { success: true, changed: true, config: row, previous: old, message }, error: null };
+  return { data: { success: true, changed: true, config: row, previous, message }, error: null };
 }
 
 function adminActions(body: any) {

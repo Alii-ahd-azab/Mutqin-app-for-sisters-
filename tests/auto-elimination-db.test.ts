@@ -15,6 +15,8 @@ import { computeBatchDelays, type BatchProgram } from '../supabase/functions/_sh
 import { buildProgramSettings, mapTrackSegments, type TrackSegmentRow } from '../supabase/functions/_shared/logic/programState.ts';
 import { formatArabicDateWithDayName, joinedOnDateFromTimestamp } from '../supabase/functions/_shared/logic/calculations.ts';
 import { buildEliminationItems, eliminationConfigState, type EliminationCheckRow, type EliminationConfig, type MemberStatusEventRow } from '../supabase/functions/_shared/logic/autoElimination.ts';
+import { buildBatchAdminAlerts, SERIOUS_DEBT_THRESHOLD } from '../supabase/functions/_shared/logic/notifications.ts';
+import { SEVERE_DELAY_THRESHOLD } from '../supabase/functions/_shared/logic/memberDelayStatus.ts';
 import { applyNewMigrations, createSchemaDb, SCHEMA_DUMP } from './harness.ts';
 
 const skip = !fs.existsSync(SCHEMA_DUMP) && `schema dump not found (${SCHEMA_DUMP}); set SISTERS_SCHEMA_DUMP`;
@@ -903,5 +905,105 @@ test('re-enable: a new start date (today or later) is required; misses made whil
     // From the new start: 3 new misses → eliminated.
     await simulate(7, 10, misses({ tas: { tasmia: [7, 8, 9] } }));
     assert.equal(await active('tas'), false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Settings correction: «تطبيق الإقصاء التلقائي» = date + threshold + enabled in ONE request; OFF = the
+// batch's standard severe-delay monitoring (the admins' 3-day alert, notifications.ts), never an elimination
+// ---------------------------------------------------------------------------------------------------
+
+/** Exactly what the settings card's «تطبيق الإقصاء التلقائي» sends: one request with all three values. */
+const applyRule = async (from: string, threshold: number, batchKey = 'batchA') =>
+  ((await configure(batchKey, { enabled: true, from, threshold })).rows[0] as any).r;
+
+/** The admins' alerts of batch A now (the same shared code as App.tsx / getBatchAdminAlerts). */
+async function adminAlertsA() {
+  const { members, delayById } = computeBatchDelays(await loadProgram(id.batchA), today);
+  return buildBatchAdminAlerts({ id: id.batchA, name: 'أ' }, members, delayById).map((a) => ({
+    member: a.memberId,
+    issues: a.issues.map((i) => `${i.category}:${i.count}`).join('+'),
+    key: a.key,
+    eligible: a.eligibleForExclusion,
+  }));
+}
+
+test('Apply (one request): saves the date and threshold AND enables a never-configured batch; updates a running rule in place; a new date starts a new baseline; a past new date is refused', { skip }, async () => {
+  await scratch(async () => {
+    await simulate(1, 2, () => ({ tasmia: true, revision: true })); // not configured: disabled runs
+    await setToday(dateOf(3));
+    const first = await applyRule(today, 5);
+    assert.equal(first.changed, true);
+    assert.deepEqual(await cfgRow('batchA').then((c) => [c.enabled, c.effective_from, c.threshold, c.updated_by]), [true, dateOf(3), 5, id.master], 'one request: enabled with its date and threshold');
+    await simulate(3, 5, misses({ tas: { tasmia: [3, 4, 5] } }));
+    await setToday(dateOf(6));
+    // Updating the running rule: the saved (now past) start date stays valid, the threshold changes.
+    const v = await version('batchA');
+    assert.equal((await applyRule(dateOf(3), 4)).changed, true);
+    assert.deepEqual(await cfgRow('batchA').then((c) => [c.enabled, c.effective_from, c.threshold]), [true, dateOf(3), 4]);
+    assert.ok((await version('batchA')) > v, 'an update bumps the program state (in-flight decisions become stale)');
+    await expectError('select public.auto_elimination_configure($1, true, $2, 4, $3)', [id.batchA, dateOf(5), id.master], /تاريخ ماضٍ/);
+    // A new start date (today): a fresh baseline — the 3 misses before it are old debt.
+    await applyRule(today, 4);
+    assert.deepEqual(await cfgRow('batchA').then((c) => [c.enabled, c.effective_from, c.threshold]), [true, dateOf(6), 4]);
+    await runJob();
+    const c = await check('tas', 6);
+    assert.deepEqual([c.tasmia_debt, c.tasmia_allowance, c.tasmia_new, c.threshold], [3, 3, 0, 4]);
+    assert.match(c.epoch_key, new RegExp(`\\|effective_date\\|${dateOf(6)}$`));
+    assert.equal(await active('tas'), true);
+    assert.equal((await applyRule(today, 4)).changed, false, 'the same values again change nothing');
+  });
+});
+
+test('OFF = the standard 3-day admin alert (Tasmi\'a OR self-revision), never an elimination; stopping keeps existing alerts; the custom threshold never changes the alert; repeated runs add nothing', { skip }, async () => {
+  await scratch(async () => {
+    assert.equal(SERIOUS_DEBT_THRESHOLD, 3);
+    assert.equal(SEVERE_DELAY_THRESHOLD, 3);
+    // Rule ON with a high threshold (10): 3 overdue days eliminate nobody but already alert the admins.
+    await enable(D1, 'batchA', 10);
+    await simulate(1, 3, misses({ tas: { tasmia: [1, 2, 3] }, rev: { revision: [1, 2, 3] }, old: { tasmia: [2, 3] } }));
+    await setToday(dateOf(4));
+    await runJob();
+    const on = await adminAlertsA();
+    assert.deepEqual(
+      on.map((a) => [a.member, a.issues, a.eligible]).sort(),
+      [[id.rev, 'revision:3', true], [id.tas, 'tasmia:3', true]].sort(),
+      '3 Tasmi\'a days → alert; 3 self-revision days → alert; 2 days → none'
+    );
+    // STOP (the batch is disabled while members are already severely overdue): their alerts stay.
+    await stop();
+    assert.deepEqual(await adminAlertsA(), on, 'same members, same alert keys');
+    // The scheduler keeps running every 15 minutes: disabled, writes nothing, the alerts keep their keys.
+    const before = await counts();
+    const states = async () => (await one('select count(*)::int n from public.notification_states')).n;
+    const statesBefore = await states();
+    for (let k = 0; k < 3; k++) assert.equal((await runJob()).res.status, 'disabled');
+    assert.deepEqual(await counts(), before);
+    assert.equal(await states(), statesBefore, 'no notification row is created by a run');
+    assert.deepEqual(await adminAlertsA(), on, 'no duplicate: one alert per member, stable key');
+    // The custom threshold (saved for reference while stopped) never moves the 3-day alert.
+    for (const t of [1, 2, 30]) {
+      await configure('batchA', { threshold: t });
+      assert.deepEqual(await adminAlertsA(), on, `threshold ${t} saved: alerts unchanged`);
+    }
+    // More misses while OFF: the alerts follow the debt (a third member reaches 3), nobody is eliminated.
+    await simulate(4, 6, misses({ tas: { tasmia: [4, 5, 6] }, rev: { revision: [4, 5, 6] }, old: { tasmia: [4, 5, 6] } }));
+    await setToday(dateOf(7));
+    const later = await adminAlertsA();
+    assert.deepEqual(later.map((a) => a.member).sort(), [id.old, id.rev, id.tas].sort());
+    for (const key of ['tas', 'rev', 'old']) assert.equal(await active(key), true, `${key}: not eliminated while OFF`);
+    assert.equal(await autoEvents('tas') + await autoEvents('rev') + await autoEvents('old'), 0);
+    assert.equal((await one('select count(*)::int n from public.auto_elimination_checks where batch_id=$1 and program_date>$2', [id.batchA, dateOf(4)])).n, 0, 'no evaluation while OFF');
+  });
+  await scratch(async () => {
+    // Never configured at all (batch B): the same standard alert applies; A's rule (ON) changes nothing in B.
+    await enable(D1, 'batchA', 3);
+    await simulateAll(1, 3, misses({ b1: { tasmia: [1, 2, 3] }, b2: { revision: [2, 3] } }));
+    await setToday(dateOf(4));
+    await runJob(id.batchB);
+    const { members, delayById } = computeBatchDelays(await loadProgram(id.batchB), today);
+    const bAlerts = buildBatchAdminAlerts({ id: id.batchB, name: 'ب' }, members, delayById);
+    assert.deepEqual(bAlerts.map((a) => [a.memberId, a.issues.map((i) => `${i.category}:${i.count}`).join('+')]), [[id.b1, 'tasmia:3']]);
+    assert.equal(await active('b1'), true);
   });
 });

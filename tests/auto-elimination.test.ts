@@ -186,3 +186,21 @@ test('Arabic day counts; the separate severe-delay threshold is unchanged', () =
   const ev = evaluateMember({ debt: { tasmia: 0, revision: 11 }, previous: { epoch_key: epoch.key, tasmia_allowance: 0, revision_allowance: 0 }, epoch, threshold: 11 });
   assert.equal(autoEliminationReason(ev, 'x', 11), 'إقصاء مبدئي تلقائي: 11 يومًا مراجعة فائتة جديدة منذ x (الحد 11 يومًا)');
 });
+
+test('the member\'s own serious 3-day warning does not depend on the automatic rule or its custom threshold; stable keys (no duplicates)', () => {
+  const base = {
+    batchId: 'b', today: '2026-12-10', isActive: true, hasStarted: true, isCompleted: false, isRestDay: false,
+    tasmia: { pastMissedCount: 3, requiredQuarter: 7 }, revision: { pastMissedDates: ['2026-12-07', '2026-12-08', '2026-12-09'] },
+    distant: { overdue: [], todayAssignment: null, hasCompletedToday: false },
+  };
+  const serious = (autoElimination: { tasmiaNew: number; revisionNew: number; threshold: number } | null) =>
+    buildMemberNotifications({ ...base, autoElimination })
+      .filter((n) => n.kind === 'tasmia-overdue' || n.kind === 'revision-overdue')
+      .map((n) => [n.kind, n.tone, n.urgent, n.key]);
+  const off = serious(null);
+  assert.deepEqual(off.map((n) => n.slice(0, 3)), [['tasmia-overdue', 'serious', true], ['revision-overdue', 'serious', true]], 'rule OFF: the standard 3-day warnings');
+  for (const threshold of [1, 3, 10, 30]) assert.deepEqual(serious({ tasmiaNew: 0, revisionNew: 0, threshold }), off, `rule ON, threshold ${threshold}: same 3-day warnings`);
+  assert.deepEqual(serious(null), off, 'recomputed (every refresh): identical keys');
+  const two = buildMemberNotifications({ ...base, autoElimination: { tasmiaNew: 2, revisionNew: 0, threshold: 1 }, tasmia: { pastMissedCount: 2, requiredQuarter: 8 }, revision: { pastMissedDates: [] } });
+  assert.equal(two.find((n) => n.kind === 'tasmia-overdue')?.tone, 'strong', 'a threshold of 1 does not make 2 days serious');
+});
