@@ -19,6 +19,7 @@ import {
   quarterStartSeq,
   revisionChangeDay,
 } from '../lib/calculations';
+import { SERIOUS_DEBT_THRESHOLD } from '../lib/notifications';
 
 /*
  * «مقادير الورد اليومي»: the batch's current daily amounts per track, a form to change them, the pending
@@ -288,11 +289,18 @@ export const ProgramAmountsSettings: React.FC<Props> = ({ batch, settings, restD
   );
 };
 
+
 /*
- * Automatic initial elimination, PER BATCH. Master admins choose the batch first, then see and edit THAT
- * batch's own state, start date and threshold (stop / re-enable included); other admins see their batch's
- * state read-only. Stopping keeps the saved date and threshold; re-enabling asks for a new start date
- * (today or later) so the days missed while the rule was stopped never count.
+ * Automatic initial elimination, PER BATCH — exactly two actions (master admins; batch admins read only):
+ *   «تطبيق الإقصاء التلقائي» saves the selected batch's start date and threshold AND turns its rule on in ONE
+ *     confirmed request (a running rule is updated the same way). A stopped batch needs a start date of
+ *     today or later (the form defaults to today, never to the old saved date), so the stopped interval is
+ *     never counted; a new start date on a running rule starts a new count too.
+ *   «إيقاف الإقصاء التلقائي» (confirmed) turns off that batch's rule only: its date and threshold stay saved
+ *     for reference, nobody is restored, no history is removed. Disabled while the rule is already off.
+ * OFF is not "no monitoring": the batch keeps its standard severe-delay alerts — the admins' serious alert
+ * at 3 overdue days of Tasmi'a or of self-revision (SERIOUS_DEBT_THRESHOLD, notifications.ts), which never
+ * reads this configuration and never eliminates anybody.
  */
 type RunRow = Awaited<ReturnType<typeof api.getAutoEliminationBatchRuns>>[number];
 
@@ -339,11 +347,11 @@ const AutoEliminationCard: React.FC<{
 
   const [threshold, setThreshold] = useState(String(cfg?.threshold ?? AUTO_THRESHOLD_DEFAULT));
   const [from, setFrom] = useState(today);
-  const [confirm, setConfirm] = useState<null | 'stop' | 'enable'>(null);
+  const [confirm, setConfirm] = useState<null | 'apply' | 'stop'>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   // Switching batch (or a saved change) reloads that batch's own values. A stopped batch's form starts
-  // from today, never from its old start date.
+  // from today, never from its old (stale) start date.
   useEffect(() => {
     setThreshold(String(cfg?.threshold ?? AUTO_THRESHOLD_DEFAULT));
     setFrom(enabled && cfg?.effective_from ? cfg.effective_from : today);
@@ -362,11 +370,20 @@ const AutoEliminationCard: React.FC<{
 
   const thresholdNum = /^\d+$/.test(threshold.trim()) ? Number(threshold.trim()) : NaN;
   const thresholdOk = isValidThreshold(thresholdNum);
-  const fromChanged = !enabled || from !== cfg?.effective_from;
-  const fromOk = /^\d{4}-\d{2}-\d{2}$/.test(from) && (!fromChanged || from >= today);
-  const dirty = !cfg || thresholdNum !== cfg.threshold || (enabled && from !== cfg.effective_from);
+  // A new start date (always, when turning the rule on) must be today or later; a running rule may keep
+  // its own past start date.
+  const newStart = !enabled || from !== cfg?.effective_from;
+  const fromOk = /^\d{4}-\d{2}-\d{2}$/.test(from) && (!newStart || from >= today);
+  const hasChange = !enabled || newStart || thresholdNum !== cfg?.threshold;
+  const canApply = !busy && thresholdOk && fromOk && hasChange;
 
-  const submit = async (payload: { enabled?: boolean; effectiveFrom?: string; threshold?: number }) => {
+  // Editing the form never opens (or keeps) a confirmation; only the two buttons do.
+  const edit = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    set(e.target.value);
+    setConfirm(null);
+  };
+
+  const submit = async (payload: { enabled: boolean; effectiveFrom?: string; threshold?: number }) => {
     setBusy(true);
     setMsg(null);
     try {
@@ -382,17 +399,9 @@ const AutoEliminationCard: React.FC<{
     }
   };
 
-  const apply = () =>
-    enabled
-      ? submit({ threshold: thresholdNum, ...(from !== cfg?.effective_from ? { effectiveFrom: from } : {}) })
-      : submit({ threshold: thresholdNum });
-
-  const statusText =
-    state === 'active'
-      ? `مفعّل — يُحتسب التقصير منذ ${formatArabicDateWithDayName(cfg!.effective_from!)}`
-      : state === 'not_yet_effective'
-      ? `مفعّل — يبدأ احتساب التقصير ${formatArabicDateWithDayName(cfg!.effective_from!)}`
-      : 'الإقصاء التلقائي متوقف لهذه الدفعة';
+  const warnDays = arabicDays(SERIOUS_DEBT_THRESHOLD);
+  const ruleText = (n: number) =>
+    `يُقصى العضو مبدئيًا عند بلوغ ${arabicDays(n)} فائتة جديدة في التسميع أو في المراجعة الذاتية (كل مسار على حدة، دون جمعهما)`;
 
   return (
     <div id="auto-elimination-settings" className="p-4 rounded-2xl bg-rose-50/50 border border-rose-200 space-y-3 text-xs">
@@ -400,22 +409,17 @@ const AutoEliminationCard: React.FC<{
         <ShieldAlert className="w-4 h-4 text-rose-700" />
         الإقصاء المبدئي التلقائي
       </div>
-      <p className="text-rose-900/90 leading-relaxed">
-        لكل دفعة إعدادها الخاص. يُقصى العضو مبدئيًا (إقصاء قابل للتراجع، دون حذف) عندما تبلغ أيامه الفائتة <strong>الجديدة</strong> في
-        التسميع وحده <strong>أو</strong> في المراجعة الذاتية وحدها عددَ أيام التقصير المحدد للدفعة — لا يُجمع المساران معًا، ولا يلزم أن تكون
-        الأيام متتالية، واستدراك الفائت يُسقطه. ما فات قبل تاريخ بدء الاحتساب — أو أثناء إيقاف القاعدة — لا يُحتسب. يعمل الفحص تلقائيًا كل
-        صباح بعد الساعة 5:00 بتوقيت القاهرة دون حاجة لفتح الموقع.
-      </p>
 
+      {/* 1. Batch */}
       {isMasterAdmin && selectable.length > 0 && (
-        <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600 max-w-xs">
+        <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600 sm:max-w-xs">
           <span>الدفعة</span>
           <select
             id="auto-elimination-batch"
             value={selectedId}
             onChange={(e) => setSelectedId(e.target.value)}
             disabled={busy}
-            className="px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm text-stone-900"
+            className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm text-stone-900"
           >
             {selectable.map((b) => (
               <option key={b.id} value={b.id}>
@@ -426,43 +430,68 @@ const AutoEliminationCard: React.FC<{
         </label>
       )}
 
-      <div className="rounded-xl bg-white/80 border border-rose-100 p-3 space-y-1">
-        <div id="auto-elimination-batch-name" className="font-bold text-stone-900">
+      {/* 2–3. Current status and what it means for this batch */}
+      <div
+        id="auto-elimination-state-box"
+        className={`rounded-xl border p-3 space-y-1.5 ${enabled ? 'bg-rose-100/60 border-rose-300' : 'bg-white/80 border-stone-200'}`}
+      >
+        <div id="auto-elimination-batch-name" className="text-[11px] text-stone-500">
           الدفعة: «{selectedBatch.name}»
         </div>
-        <div id="auto-elimination-status" className={`font-bold ${enabled ? 'text-rose-900' : 'text-stone-600'}`} data-state={state}>
-          {statusText}
+        <div id="auto-elimination-status" className={`font-bold text-sm ${enabled ? 'text-rose-900' : 'text-stone-800'}`} data-state={state}>
+          {enabled ? 'الإقصاء التلقائي مفعّل لهذه الدفعة' : 'الإقصاء التلقائي متوقف لهذه الدفعة'}
         </div>
-        <div id="auto-elimination-current-threshold" className="text-stone-700">
-          عدد أيام التقصير المؤدية للإقصاء: <strong>{arabicDays(cfg?.threshold ?? AUTO_THRESHOLD_DEFAULT)}</strong>
-          {!cfg && ' (القيمة الافتراضية؛ لم تُحفظ إعدادات لهذه الدفعة بعد)'}
+        <div id="auto-elimination-mode" className="text-stone-700 leading-relaxed space-y-1" data-mode={enabled ? 'automatic' : 'standard-warning'}>
+          {enabled && cfg?.effective_from ? (
+            <>
+              <div id="auto-elimination-current-from">
+                {state === 'not_yet_effective' ? 'يبدأ احتساب التقصير: ' : 'يُحتسب التقصير منذ: '}
+                <strong>{formatArabicDateWithDayName(cfg.effective_from)}</strong>
+              </div>
+              <div id="auto-elimination-current-threshold">
+                حد الإقصاء التلقائي: <strong>{arabicDays(cfg.threshold)}</strong> — {ruleText(cfg.threshold)}.
+              </div>
+              {state === 'not_yet_effective' && (
+                <div className="text-[11px] text-stone-600">
+                  حتى ذلك اليوم: يستمر التنبيه الإداري عند بلوغ {warnDays} من التقصير، دون إقصاء تلقائي.
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div id="auto-elimination-standard-warning" className="font-semibold text-stone-800">
+                يستمر التنبيه الإداري عند بلوغ {warnDays} من التقصير، دون إقصاء تلقائي.
+              </div>
+              <div className="text-[11px] text-stone-500">
+                يظهر للمشرفات تنبيه التأخر الشديد كالمعتاد، ويبقى قرار الإقصاء أو إعادة التفعيل يدويًا.
+              </div>
+              {cfg?.effective_from && (
+                <div id="auto-elimination-saved-reference" className="text-[11px] text-stone-500">
+                  آخر إعداد محفوظ (للرجوع إليه فقط): بدء الاحتساب {formatArabicDateWithDayName(cfg.effective_from)}، الحد {arabicDays(cfg.threshold)}
+                </div>
+              )}
+            </>
+          )}
         </div>
-        {!enabled && cfg?.effective_from && (
-          <div className="text-[11px] text-stone-500">آخر تاريخ بدء محفوظ: {formatArabicDateWithDayName(cfg.effective_from)} (يُطلب تاريخ جديد عند إعادة التفعيل)</div>
-        )}
-        {runs[0] && (
-          <div id="auto-elimination-last-run" className="text-[11px] text-stone-600">
-            آخر فحص تلقائي: {new Date(runs[0].created_at).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })} — {RUN_STATUS[runs[0].status] || runs[0].status}
-            {runs[0].eliminated > 0 ? ` — أُقصي ${runs[0].eliminated}` : ''}
-          </div>
-        )}
       </div>
 
       {isMasterAdmin && (
-        <div className="space-y-2">
-          <div className="flex items-end gap-2 flex-wrap">
-            <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600">
+        <div className="space-y-3">
+          {/* 4–5. Start date and threshold */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600 min-w-0">
               <span>بدء احتساب التقصير من</span>
               <input
                 id="auto-elimination-from"
                 type="date"
                 min={today}
                 value={from}
-                onChange={(e) => setFrom(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-stone-200 bg-white"
+                onChange={edit(setFrom)}
+                disabled={busy}
+                className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white"
               />
             </label>
-            <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600">
+            <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600 min-w-0">
               <span>عدد أيام التقصير المؤدية للإقصاء</span>
               <input
                 id="auto-elimination-threshold"
@@ -472,8 +501,9 @@ const AutoEliminationCard: React.FC<{
                 max={AUTO_THRESHOLD_MAX}
                 step={1}
                 value={threshold}
-                onChange={(e) => setThreshold(e.target.value)}
-                className="w-24 px-3 py-2 rounded-xl border border-stone-200 bg-white"
+                onChange={edit(setThreshold)}
+                disabled={busy}
+                className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white"
               />
             </label>
           </div>
@@ -482,62 +512,80 @@ const AutoEliminationCard: React.FC<{
               أدخلي عددًا صحيحًا من {AUTO_THRESHOLD_MIN} إلى {AUTO_THRESHOLD_MAX}
             </div>
           )}
-          {!fromOk && <div className="text-[11px] font-semibold text-rose-800">تاريخ بدء الاحتساب لا يكون في الماضي</div>}
-          {enabled && from !== cfg?.effective_from && fromOk && (
+          {!fromOk && (
+            <div id="auto-elimination-from-error" className="text-[11px] font-semibold text-rose-800">
+              تاريخ بدء الاحتساب لا يكون في الماضي
+            </div>
+          )}
+          {enabled && newStart && fromOk && (
             <div className="text-[11px] text-amber-800">تغيير تاريخ البدء يبدأ احتسابًا جديدًا: ما فات قبله لا يُحتسب.</div>
           )}
-          <p className="text-[11px] text-stone-500">يُطبَّق الحد الجديد من الفحص التالي، ولا يُقصى أحد لحظة الحفظ.</p>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              id="auto-elimination-save"
-              disabled={busy || !thresholdOk || !fromOk || !dirty}
-              onClick={apply}
-              className="px-4 py-2 rounded-xl font-bold text-white bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 cursor-pointer"
-            >
-              تطبيق الإعدادات
-            </button>
-            {enabled ? (
+          {/* 6. The two actions, always shown side by side */}
+          <div id="auto-elimination-actions" className="grid grid-cols-2 gap-2 items-start">
+            <div className="flex flex-col gap-1 min-w-0">
+              <button
+                id="auto-elimination-apply"
+                type="button"
+                disabled={!canApply}
+                onClick={() => setConfirm('apply')}
+                className="w-full px-3 py-2.5 rounded-xl font-bold leading-snug text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                تطبيق الإقصاء التلقائي
+              </button>
+              {enabled && !hasChange && (
+                <span id="auto-elimination-apply-hint" className="text-[10px] text-stone-500 text-center">
+                  الإعدادات الحالية مطبّقة
+                </span>
+              )}
+            </div>
+            <div className="flex flex-col gap-1 min-w-0">
               <button
                 id="auto-elimination-stop"
-                disabled={busy}
+                type="button"
+                disabled={busy || !enabled}
+                aria-disabled={busy || !enabled}
                 onClick={() => setConfirm('stop')}
-                className="px-4 py-2 rounded-xl font-bold text-white bg-stone-700 hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+                className="w-full px-3 py-2.5 rounded-xl font-bold leading-snug text-white bg-stone-700 hover:bg-stone-800 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 إيقاف الإقصاء التلقائي
               </button>
-            ) : (
-              <button
-                id="auto-elimination-enable"
-                disabled={busy || !thresholdOk || !fromOk}
-                onClick={() => setConfirm('enable')}
-                className="px-4 py-2 rounded-xl font-bold text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-50 cursor-pointer"
-              >
-                تفعيل الإقصاء التلقائي
-              </button>
-            )}
+              {!enabled && (
+                <span id="auto-elimination-stop-hint" className="text-[10px] text-stone-500 text-center">
+                  متوقف بالفعل لهذه الدفعة
+                </span>
+              )}
+            </div>
           </div>
 
           {confirm && (
             <div id="auto-elimination-confirm" role="alertdialog" aria-modal="true" className="p-3 rounded-xl border-2 border-rose-300 bg-white space-y-2">
-              <p className="font-bold text-stone-900 leading-relaxed">
-                {confirm === 'stop'
-                  ? `هل تريدين إيقاف الإقصاء التلقائي لدفعة «${selectedBatch.name}»؟ لن يتم حذف السجل أو إعادة تفعيل العضوات المقصيات، وتبقى الإعدادات محفوظة.`
-                  : `تفعيل الإقصاء التلقائي لدفعة «${selectedBatch.name}» ابتداءً من ${formatArabicDateWithDayName(from)}، بحد ${arabicDays(thresholdNum)} فائتة جديدة في التسميع أو في المراجعة (كل مسار على حدة)؟ ما فات قبل هذا التاريخ لا يُحتسب.`}
-              </p>
-              <div className="flex gap-2">
+              {confirm === 'apply' ? (
+                <p className="font-bold text-stone-900 leading-relaxed">
+                  {enabled
+                    ? `تحديث الإقصاء المبدئي التلقائي لدفعة «${selectedBatch.name}»: بدء احتساب التقصير ${formatArabicDateWithDayName(from)}${newStart ? ' (احتساب جديد: ما فات قبله لا يُحتسب)' : ''}، و${ruleText(thresholdNum)}؟`
+                    : `تفعيل الإقصاء المبدئي التلقائي لدفعة «${selectedBatch.name}» ابتداءً من ${formatArabicDateWithDayName(from)}: ${ruleText(thresholdNum)}. ما فات قبل هذا التاريخ لا يُحتسب.`}
+                </p>
+              ) : (
+                <p className="font-bold text-stone-900 leading-relaxed">
+                  {`هل تريدين إيقاف الإقصاء التلقائي لدفعة «${selectedBatch.name}»؟ لن يُقصى أحد تلقائيًا في هذه الدفعة بعد الآن، ويستمر التنبيه الإداري عند بلوغ ${warnDays} من التقصير. لن يتم حذف السجل أو إعادة تفعيل العضوات المقصيات، ويبقى التاريخ والعدد المحفوظان للرجوع إليهما. لا تتأثر الدفعات الأخرى.`}
+                </p>
+              )}
+              <div className="flex gap-2 flex-wrap">
                 <button
                   id="auto-elimination-confirm-yes"
+                  type="button"
                   disabled={busy}
                   onClick={() =>
                     confirm === 'stop' ? submit({ enabled: false }) : submit({ enabled: true, effectiveFrom: from, threshold: thresholdNum })
                   }
                   className={`px-4 py-2 rounded-xl font-bold text-white disabled:opacity-50 cursor-pointer ${confirm === 'stop' ? 'bg-stone-700' : 'bg-rose-700'}`}
                 >
-                  {confirm === 'stop' ? 'نعم، أوقفي الإقصاء التلقائي' : 'نعم، فعّلي الإقصاء التلقائي'}
+                  {confirm === 'stop' ? 'نعم، أوقفي الإقصاء التلقائي' : 'نعم، طبّقي الإقصاء التلقائي'}
                 </button>
                 <button
                   id="auto-elimination-confirm-no"
+                  type="button"
                   disabled={busy}
                   onClick={() => setConfirm(null)}
                   className="px-4 py-2 rounded-xl font-bold text-stone-700 bg-stone-100 hover:bg-stone-200 cursor-pointer"
@@ -549,11 +597,34 @@ const AutoEliminationCard: React.FC<{
           )}
         </div>
       )}
+
       {msg && (
         <div id="auto-elimination-message" className={`text-[11px] font-semibold ${msg.ok ? 'text-emerald-800' : 'text-rose-800'}`}>
           {msg.text}
         </div>
       )}
+
+      {/* 7. Last automatic check */}
+      <div className="border-t border-rose-100 pt-2 space-y-1 text-[11px] text-stone-600">
+        <div id="auto-elimination-last-run">
+          آخر فحص تلقائي:{' '}
+          {runs[0]
+            ? `${new Date(runs[0].created_at).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })} — ${RUN_STATUS[runs[0].status] || runs[0].status}${
+                runs[0].eliminated > 0 ? ` — أُقصي ${runs[0].eliminated}` : ''
+              }`
+            : 'لا يوجد بعد'}
+        </div>
+        <details>
+          <summary className="cursor-pointer font-semibold text-stone-700">كيف يعمل؟</summary>
+          <p className="mt-1 leading-relaxed">
+            لكل دفعة إعدادها الخاص. عند التفعيل يُقصى العضو مبدئيًا (إقصاء قابل للتراجع، دون حذف) عندما تبلغ أيامه الفائتة{' '}
+            <strong>الجديدة</strong> في التسميع وحده <strong>أو</strong> في المراجعة الذاتية وحدها العددَ المحدد — لا يُجمع المساران، ولا يلزم
+            أن تكون الأيام متتالية، واستدراك الفائت يُسقطه، وما فات قبل تاريخ البدء أو أثناء الإيقاف لا يُحتسب. يعمل الفحص تلقائيًا كل صباح بعد
+            الساعة 5:00 بتوقيت القاهرة دون حاجة لفتح الموقع. أما التنبيه الإداري عند {warnDays} من التقصير فمستقل عن هذا الإعداد ويعمل في
+            الحالتين.
+          </p>
+        </details>
+      </div>
     </div>
   );
 };
