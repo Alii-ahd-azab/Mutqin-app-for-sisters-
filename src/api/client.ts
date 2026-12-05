@@ -1216,10 +1216,12 @@ async function getPeerTestAttemptsForTests(
  */
 const CHECK_COLUMNS =
   'user_id, program_date, cycle_id, epoch_key, epoch_started_on, tasmia_debt, revision_debt, tasmia_allowance, revision_allowance, tasmia_new, revision_new, outcome';
+const AUTO_CONFIG_COLUMNS = 'batch_id, enabled, effective_from, threshold, updated_at';
 const EVENT_COLUMNS =
   'id, user_id, batch_id, cycle_id, event_type, source, reason_code, reason_text, program_date, details, actor_name_snapshot, member_name_snapshot, created_at';
 
 async function getEliminationData(
+  batchId: string,
   cycleId: string,
   userIds: string[]
 ): Promise<{
@@ -1229,9 +1231,11 @@ async function getEliminationData(
 }> {
   try {
     const [config, checks] = await Promise.all([
+      // This batch's own configuration (no row = the rule is off for the batch).
       supabase
-        .from('auto_elimination_config')
-        .select('enabled, effective_from, threshold')
+        .from('auto_elimination_batch_config')
+        .select(AUTO_CONFIG_COLUMNS)
+        .eq('batch_id', batchId)
         .maybeSingle(),
       fetchAllRows<EliminationCheckRow>((from, to) =>
         supabase
@@ -1313,6 +1317,7 @@ async function buildBootstrap(
     getVoidedRecords(cycle.id),
     getTrackSegmentRows(cycle.id),
     getEliminationData(
+      batchId,
       cycle.id,
       users.filter((u) => u.role === 'member').map((u) => u.id)
     ),
@@ -2039,42 +2044,63 @@ export const api = {
   },
 
 
-  // Master admins: switch the automatic initial elimination on/off (first program date).
-  async adminConfigureAutoElimination(
-    enabled: boolean,
-    effectiveFrom?: string | null
-  ): Promise<{ message: string; config: EliminationConfig }> {
+  // Master admins: one batch's automatic initial elimination — on/off, first program date, threshold.
+  // Omitted fields keep the batch's saved values; stopping (enabled: false) changes nothing else.
+  async adminConfigureAutoElimination(params: {
+    batchId: string;
+    enabled?: boolean;
+    effectiveFrom?: string | null;
+    threshold?: number;
+  }): Promise<{ message: string; changed: boolean; config: EliminationConfig }> {
     return invokeFunction(
       'admin-actions',
       {
         action: 'auto-elimination-configure',
-        enabled,
-        effective_from: effectiveFrom ?? null,
+        batch_id: params.batchId,
+        ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+        ...(params.effectiveFrom ? { effective_from: params.effectiveFrom } : {}),
+        ...(params.threshold !== undefined ? { threshold: params.threshold } : {}),
       },
       'تعذر حفظ إعداد الإقصاء التلقائي'
     );
   },
 
 
-  // The latest scheduled runs of the automatic elimination (admins; monitoring).
-  async getAutoEliminationRuns(
-    limit = 5
+  // The saved automatic-elimination configuration of every batch the caller may see (RLS).
+  async getAutoEliminationConfigs(): Promise<EliminationConfig[]> {
+    const { data, error } = await supabase
+      .from('auto_elimination_batch_config')
+      .select(AUTO_CONFIG_COLUMNS);
+
+    if (error) {
+      console.warn('auto elimination configs', error);
+      return [];
+    }
+
+    return (data || []) as EliminationConfig[];
+  },
+
+
+  // The latest scheduled-run outcomes of ONE batch (admins of the batch; monitoring).
+  async getAutoEliminationBatchRuns(
+    batchId: string,
+    limit = 3
   ): Promise<
     {
-      id: string;
-      started_at: string;
-      finished_at: string | null;
-      program_date: string;
-      status: string;
-      evaluated: number;
+      run_id: string;
+      created_at: string;
+      status: 'evaluated' | 'disabled' | 'skipped' | 'stale' | 'error';
+      reason: string | null;
+      threshold: number | null;
+      checked: number;
       eliminated: number;
-      stale: number;
     }[]
   > {
     const { data, error } = await supabase
-      .from('auto_elimination_runs')
-      .select('id, started_at, finished_at, program_date, status, evaluated, eliminated, stale')
-      .order('started_at', { ascending: false })
+      .from('auto_elimination_run_batches')
+      .select('run_id, created_at, status, reason, threshold, checked, eliminated')
+      .eq('batch_id', batchId)
+      .order('created_at', { ascending: false })
       .limit(limit);
 
     if (error) {

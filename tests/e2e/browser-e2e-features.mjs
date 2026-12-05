@@ -44,7 +44,8 @@ const MARYAM = memberIdOf(A_NAMES.indexOf('مريم أحمد'));
 const ZAINAB = memberIdOf(A_NAMES.indexOf('زينب حامد'));
 const HUDA = memberIdOf(A_NAMES.indexOf('نور الهدى'));
 
-function world({ userId, segments = [], tasmiaDays = {}, reviewDays = {}, rest = [], inactive = [], events = [], checks = [], config = null }) {
+// `config` = batch A's automatic-elimination configuration; `configs` = rows for any batches.
+function world({ userId, segments = [], tasmiaDays = {}, reviewDays = {}, rest = [], inactive = [], events = [], checks = [], config = null, configs = [] }) {
   const p = (id, full_name, phone, role, is_master_admin = false, active = true) => ({
     id, full_name, phone, role, active, created_at: '2026-11-01T00:00:00Z', deactivated_at: active ? null : '2026-12-08T03:05:00Z', is_master_admin,
   });
@@ -87,7 +88,8 @@ function world({ userId, segments = [], tasmiaDays = {}, reviewDays = {}, rest =
     admin_notification_batch_subscriptions: [],
     admin_alert_dismissals: [],
     voided_daily_records: [],
-    auto_elimination_config: config ? [{ id: true, ...config }] : [],
+    auto_elimination_batch_config: [...(config ? [{ batch_id: ids.batchA, updated_at: '2026-12-04T10:00:00Z', ...config }] : []), ...configs],
+    auto_elimination_run_batches: [],
     auto_elimination_checks: checks,
     member_status_events: events,
     auto_elimination_runs: [],
@@ -207,6 +209,101 @@ try {
   await page.locator(`#member-row-${ZAINAB}`).getByRole('button', { name: /السجل/ }).click();
   const hist = await text(page, '#elimination-history-list');
   record('history modal: automatic vs manual badge, Cairo time', hist.includes('إقصاء مبدئي') && hist.includes('تلقائي'), hist);
+  await context.close();
+
+  // ================================================================== 2b. per-batch threshold in the member's warnings
+  const hudaCheck = (n) => [{ user_id: HUDA, program_date: '2026-12-10', cycle_id: ids.cycleA, epoch_key: 'x', epoch_started_on: '2026-12-05', tasmia_debt: n, revision_debt: 0, tasmia_allowance: 0, revision_allowance: 0, tasmia_new: n, revision_new: 0, outcome: 'ok' }];
+  const thresholdWorld = (cfg, done) => world({ userId: HUDA, segments: PAGE_SEGS, config: cfg, tasmiaDays: { [HUDA]: days(1, done) }, reviewDays: { [HUDA]: days(1, 9) }, checks: hudaCheck(9 - done) });
+  ({ page, context } = await open(thresholdWorld({ enabled: true, effective_from: '2026-12-05', threshold: 5 }, 7)));
+  record('threshold 5, 2 new misses: counter «2 من 5», no «one more» badge', (await text(page, '#auto-elimination-counter')).includes('2 من 5') && (await page.locator('#auto-elimination-warning-badge').count()) === 0, await text(page, '#auto-elimination-counter'));
+  await context.close();
+  ({ page, context } = await open(thresholdWorld({ enabled: true, effective_from: '2026-12-05', threshold: 5 }, 5)));
+  record('threshold 5, 4 new misses: «one more new miss» badge and «4 من 5»', (await page.locator('#auto-elimination-warning-badge').count()) === 1 && (await text(page, '#auto-elimination-counter')).includes('4 من 5'), await text(page, '#auto-elimination-counter'));
+  await context.close();
+  ({ page, context } = await open(thresholdWorld({ enabled: false, effective_from: '2026-12-05', threshold: 3 }, 5)));
+  record('rule stopped for her batch: no automatic-elimination counter or badge', (await page.locator('#auto-elimination-counter').count()) === 0 && (await page.locator('#auto-elimination-warning-badge').count()) === 0);
+  await context.close();
+
+  // ================================================================== 2c. per-batch automatic-elimination settings (master)
+  const settingsWorld = (userId) => world({
+    userId,
+    configs: [
+      { batch_id: ids.batchA, enabled: true, effective_from: '2026-12-05', threshold: 3, updated_at: '2026-12-04T10:00:00Z' },
+      { batch_id: ids.batchB, enabled: true, effective_from: '2026-12-12', threshold: 5, updated_at: '2026-12-04T10:00:00Z' },
+    ],
+  });
+  const worldCfg = (page, batchId) => page.evaluate((b) => JSON.parse(JSON.stringify(window.__e2e.world.tables.auto_elimination_batch_config.find((r) => r.batch_id === b) || null)), batchId);
+  const openAutoSettings = async (page) => {
+    await page.getByRole('button', { name: /الإعدادات/ }).first().click();
+    await page.waitForSelector('#auto-elimination-settings');
+    await page.waitForTimeout(300);
+  };
+  const pickBatch = async (page, batchId) => {
+    await page.selectOption('#auto-elimination-batch', batchId);
+    await page.waitForTimeout(250);
+  };
+  ({ page, context } = await open(settingsWorld(ids.master)));
+  await openAutoSettings(page);
+  const batchOptions = await page.locator('#auto-elimination-batch option').allInnerTexts();
+  record('auto-elimination: master chooses the batch first (every batch listed)', ['الدفعة أ', 'الدفعة ب', 'الدفعة ج'].every((b) => batchOptions.includes(b)), JSON.stringify(batchOptions));
+  await pickBatch(page, ids.batchA);
+  record('batch A: its own state, date and threshold (3)', (await text(page, '#auto-elimination-batch-name')).includes('الدفعة أ') && (await text(page, '#auto-elimination-status')).includes('مفعّل') && (await page.inputValue('#auto-elimination-threshold')) === '3' && (await page.locator('#auto-elimination-stop').count()) === 1, await text(page, '#auto-elimination-status'));
+  await pickBatch(page, ids.batchB);
+  record('switching to batch B loads B\'s own values (threshold 5, starts 12 December)', (await text(page, '#auto-elimination-batch-name')).includes('الدفعة ب') && (await page.inputValue('#auto-elimination-threshold')) === '5' && (await page.inputValue('#auto-elimination-from')) === '2026-12-12' && (await text(page, '#auto-elimination-status')).includes('يبدأ احتساب التقصير'), await text(page, '#auto-elimination-status'));
+  await pickBatch(page, ids.batchC);
+  record('batch C (never configured): stopped, default 3, «تفعيل» offered, no «إيقاف»', (await text(page, '#auto-elimination-status')).includes('الإقصاء التلقائي متوقف لهذه الدفعة') && (await page.inputValue('#auto-elimination-threshold')) === '3' && (await page.locator('#auto-elimination-enable').count()) === 1 && (await page.locator('#auto-elimination-stop').count()) === 0);
+  // Threshold input validation (A)
+  await pickBatch(page, ids.batchA);
+  const invalidBlocks = [];
+  for (const bad of ['0', '31', '2.5', '-1']) {
+    await page.fill('#auto-elimination-threshold', bad);
+    invalidBlocks.push((await page.locator('#auto-elimination-threshold-error').count()) === 1 && (await page.locator('#auto-elimination-save').isDisabled()));
+  }
+  record('threshold input: 0, 31, 2.5, -1 refused (message, «تطبيق» disabled)', invalidBlocks.every(Boolean), JSON.stringify(invalidBlocks));
+  await page.fill('#auto-elimination-threshold', '5');
+  await page.click('#auto-elimination-save');
+  await page.waitForSelector('#auto-elimination-message');
+  let aCfg = await worldCfg(page, ids.batchA);
+  record('«تطبيق الإعدادات»: A saved with threshold 5, still enabled, same start date', aCfg.threshold === 5 && aCfg.enabled === true && aCfg.effective_from === '2026-12-05', JSON.stringify(aCfg));
+  const bBefore = await worldCfg(page, ids.batchB);
+  // Stop: confirmation dialog, cancel, then confirm
+  await page.click('#auto-elimination-stop');
+  const dialogText = await text(page, '#auto-elimination-confirm');
+  record('stop asks for confirmation (names the batch; history kept, nobody restored)', dialogText.includes('الدفعة أ') && dialogText.includes('لن يتم حذف السجل أو إعادة تفعيل العضوات المقصيات'), dialogText);
+  await page.click('#auto-elimination-confirm-no');
+  record('cancel: dialog closed, A still enabled', (await page.locator('#auto-elimination-confirm').count()) === 0 && (await worldCfg(page, ids.batchA)).enabled === true);
+  await page.click('#auto-elimination-stop');
+  await page.click('#auto-elimination-confirm-yes');
+  await page.waitForSelector('#auto-elimination-enable');
+  aCfg = await worldCfg(page, ids.batchA);
+  record('stopped: A disabled with its threshold (5) and start date kept', aCfg.enabled === false && aCfg.threshold === 5 && aCfg.effective_from === '2026-12-05', JSON.stringify(aCfg));
+  record('stopped state shown: «الإقصاء التلقائي متوقف لهذه الدفعة» + «تفعيل»', (await text(page, '#auto-elimination-status')).includes('متوقف لهذه الدفعة') && (await page.locator('#auto-elimination-enable').count()) === 1);
+  record('stopping A leaves B untouched', JSON.stringify(await worldCfg(page, ids.batchB)) === JSON.stringify(bBefore));
+  // Re-enable: a fresh start date (today by default, never the old one), confirmed
+  record('re-enable form starts from today (10 December), not the old start date', (await page.inputValue('#auto-elimination-from')) === '2026-12-10' && (await text(page, '#auto-elimination-settings')).includes('آخر تاريخ بدء محفوظ'), await page.inputValue('#auto-elimination-from'));
+  await page.click('#auto-elimination-enable');
+  const enableText = await text(page, '#auto-elimination-confirm');
+  record('re-enable asks to confirm the new start date and threshold', enableText.includes('الدفعة أ') && enableText.includes('10 ديسمبر') && enableText.includes('5 أيام'), enableText);
+  await page.click('#auto-elimination-confirm-yes');
+  await page.waitForSelector('#auto-elimination-stop');
+  aCfg = await worldCfg(page, ids.batchA);
+  record('re-enabled from today with the kept threshold (5)', aCfg.enabled === true && aCfg.effective_from === '2026-12-10' && aCfg.threshold === 5, JSON.stringify(aCfg));
+  await shot(page, 'auto-elimination-settings');
+  await context.close();
+  ({ page, context } = await open(settingsWorld(ids.master), { width: 375, height: 800 }));
+  await openAutoSettings(page);
+  const cardOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+  record('mobile 375: settings card fits (no horizontal scroll), selector usable', !cardOverflow && (await page.locator('#auto-elimination-batch').isVisible()));
+  await page.locator('#auto-elimination-settings').scrollIntoViewIfNeeded();
+  await shot(page, 'auto-elimination-settings-mobile');
+  await context.close();
+  // A batch admin: read-only state of her own batch, no controls
+  ({ page, context } = await open(settingsWorld(ids.adminA)));
+  await openAutoSettings(page);
+  const controls = await page.locator('#auto-elimination-batch, #auto-elimination-threshold, #auto-elimination-from, #auto-elimination-save, #auto-elimination-stop, #auto-elimination-enable').count();
+  record('batch admin: sees her batch\'s state only, no configuration controls', controls === 0 && (await text(page, '#auto-elimination-status')).includes('مفعّل') && (await text(page, '#auto-elimination-current-threshold')).includes('3 أيام'), `controls=${controls}`);
+  const refused = await page.evaluate(async () => (await window.__e2e.supabase.functions.invoke('admin-actions', { body: { action: 'auto-elimination-configure', batch_id: 'b-a', enabled: false } })).data);
+  record('batch admin: a direct configure request is refused (master only)', !!refused.error && (await worldCfg(page, ids.batchA)).enabled === true, JSON.stringify(refused));
   await context.close();
 
   // ================================================================== 3. admin settings card (Correction 2)

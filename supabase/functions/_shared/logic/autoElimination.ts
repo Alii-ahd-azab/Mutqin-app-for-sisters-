@@ -6,24 +6,77 @@
 // past obligation removes it, rest / pause / «المراجعة البعيدة» days are never obligations, checkpoint-
 // excused Tasmi'a days are not owed). One missed program day = one miss, whatever its amount.
 //
+// The rule is configured PER BATCH (public.auto_elimination_batch_config): enabled, effective_from and
+// threshold (1..30 NEW missed program days). No configuration = disabled.
+//
 // OLD debt never triggers the automatic rule. Each member has a BASELINE (epoch): the latest of
-//   * the rule's effective date (auto_elimination_config.effective_from),
+//   * her batch's effective date (effective_from — re-enabling a stopped batch needs a new one, today or
+//     later, so the days missed while it was stopped become old debt),
 //   * her batch's current cycle start,
 //   * the date she joined her current batch (a transfer starts a new baseline),
 //   * her last restoration (member_status_events 'restored').
 // Every evaluation records her debt per track; her ALLOWANCE is the lowest debt recorded since the
-// baseline (on a restoration: the debt at that moment). NEW misses = debt − allowance. When NEW misses
-// reach the threshold (3) in Tasmi'a OR in revision → automatic initial elimination.
-//   e.g. 0 old debt: miss Mon, do Tue, miss Wed, do Thu, miss Fri → debt 3, allowance 0 → eliminated Sat.
+// baseline (on a restoration: the debt at that moment). NEW misses = debt − allowance. When the NEW misses
+// of ONE track (Tasmi'a OR revision — never the two added together) reach the batch's threshold →
+// automatic initial elimination. The misses need not be consecutive.
+//   e.g. threshold 3, 0 old debt: miss Mon, do Tue, miss Wed, do Thu, miss Fri → 3 new → eliminated Sat.
 //   e.g. 5 old debt, doing the daily amount every day → debt stays 5 = allowance → never eliminated by
-//        the old debt; 3 further missed days → 8 − 5 = 3 → eliminated.
+//        the old debt; 3 further missed days → 8 − 5 = 3 → eliminated (threshold 3).
+//   e.g. threshold 5: 3 new Tasmi'a + 2 new revision misses → NOT eliminated (each track counts alone).
 
 import type { MemberDelayStatus } from './memberDelayStatus.ts';
 
 export interface EliminationConfig {
+  batch_id?: string;
   enabled: boolean;
   effective_from: string | null;
   threshold: number;
+  updated_at?: string;
+}
+
+export const AUTO_THRESHOLD_MIN = 1;
+export const AUTO_THRESHOLD_MAX = 30;
+export const AUTO_THRESHOLD_DEFAULT = 3;
+
+/** A whole number of days from 1 to 30 (anything else — 0, negative, decimal, text — is refused). */
+export function isValidThreshold(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= AUTO_THRESHOLD_MIN && value <= AUTO_THRESHOLD_MAX;
+}
+
+export type EliminationConfigState = 'active' | 'disabled' | 'not_yet_effective' | 'invalid';
+
+/**
+ * What the rule does for a batch on `today`: 'active' = evaluate its members; 'disabled' = no
+ * configuration or stopped; 'not_yet_effective' = enabled from a later date; 'invalid' = a malformed
+ * configuration (skipped and reported — it never blocks the other batches).
+ */
+export function eliminationConfigState(config: EliminationConfig | null | undefined, today: string): EliminationConfigState {
+  if (!config || !config.enabled) return 'disabled';
+  if (!config.effective_from || !/^\d{4}-\d{2}-\d{2}$/.test(config.effective_from) || !isValidThreshold(Number(config.threshold))) return 'invalid';
+  if (today < config.effective_from) return 'not_yet_effective';
+  return 'active';
+}
+
+/** «يوم واحد», «يومان», «3 أيام» … «10 أيام», «11 يومًا» … */
+export function arabicDays(n: number): string {
+  if (n === 1) return 'يوم واحد';
+  if (n === 2) return 'يومان';
+  if (n >= 3 && n <= 10) return `${n} أيام`;
+  return `${n} يومًا`;
+}
+
+/**
+ * Tracks where ONE more new missed day reaches the batch's threshold (the warning shown to the member
+ * and in the notifications). Only while the rule is active for her batch (callers pass null otherwise).
+ */
+export function nearAutoElimination(
+  newMisses: { tasmia: number; revision: number } | null | undefined,
+  threshold: number
+): { tasmia: boolean; revision: boolean; any: boolean } {
+  if (!newMisses || !isValidThreshold(threshold)) return { tasmia: false, revision: false, any: false };
+  const tasmia = newMisses.tasmia >= threshold - 1;
+  const revision = newMisses.revision >= threshold - 1;
+  return { tasmia, revision, any: tasmia || revision };
 }
 
 export interface EliminationCheckRow {
@@ -132,12 +185,13 @@ export function evaluateMember(input: {
   };
 }
 
-/** «إقصاء مبدئي تلقائي: 3 أيام تسميع فائتة جديدة منذ …» */
-export function autoEliminationReason(e: EliminationEvaluation, epochStartLabel: string): string {
+/** «إقصاء مبدئي تلقائي: 3 أيام تسميع فائتة جديدة منذ … (الحد 3)» */
+export function autoEliminationReason(e: EliminationEvaluation, epochStartLabel: string, threshold?: number): string {
   const parts: string[] = [];
-  if (e.reasonCode === 'tasmia_misses' || e.reasonCode === 'both') parts.push(`${e.tasmiaNew} أيام تسميع فائتة جديدة`);
-  if (e.reasonCode === 'revision_misses' || e.reasonCode === 'both') parts.push(`${e.revisionNew} أيام مراجعة فائتة جديدة`);
-  return `إقصاء مبدئي تلقائي: ${parts.join(' و')} منذ ${epochStartLabel}`;
+  if (e.reasonCode === 'tasmia_misses' || e.reasonCode === 'both') parts.push(`${arabicDays(e.tasmiaNew)} تسميع فائتة جديدة`);
+  if (e.reasonCode === 'revision_misses' || e.reasonCode === 'both') parts.push(`${arabicDays(e.revisionNew)} مراجعة فائتة جديدة`);
+  const limit = threshold ? ` (الحد ${arabicDays(threshold)})` : '';
+  return `إقصاء مبدئي تلقائي: ${parts.join(' و')} منذ ${epochStartLabel}${limit}`;
 }
 
 export interface EliminationItem {
@@ -174,14 +228,14 @@ export function buildEliminationItems(input: {
   dateLabel: (date: string) => string;
 }): EliminationItem[] {
   const { config, today } = input;
-  if (!config.enabled || !config.effective_from || today < config.effective_from) return [];
+  if (eliminationConfigState(config, today) !== 'active') return [];
   const items: EliminationItem[] = [];
   for (const m of input.members) {
     if (input.checkedToday.has(m.id)) continue;
     const delay = input.delays.get(m.id);
     if (!delay) continue;
     const epoch = memberEpoch({
-      effectiveFrom: config.effective_from,
+      effectiveFrom: config.effective_from!,
       cycle: input.cycle,
       joinedOn: input.joinedOn(m.joined_at),
       lastRestore: input.restoreByUser.get(m.id) || null,
@@ -203,7 +257,7 @@ export function buildEliminationItems(input: {
       tasmia_allowance: ev.tasmiaAllowance,
       revision_allowance: ev.revisionAllowance,
       eliminate: ev.eliminate,
-      reason_text: ev.eliminate ? autoEliminationReason(ev, input.dateLabel(epoch.startedOn)) : null,
+      reason_text: ev.eliminate ? autoEliminationReason(ev, input.dateLabel(epoch.startedOn), config.threshold) : null,
       details: ev.eliminate
         ? {
             tasmia: { debt: ev.tasmiaDebt, allowance: ev.tasmiaAllowance, new: ev.tasmiaNew, missed_program_days: delay.missedQuarters },

@@ -10,6 +10,7 @@ import { getActiveCycleDates, programDayOfDate } from '../../supabase/functions/
 import { buildProgramSettings } from '../../supabase/functions/_shared/logic/programState.ts';
 import { buildProgramPlan, revisionChangeDay, type TrackSegment } from '../../supabase/functions/_shared/logic/programPlan.ts';
 import { quarterEndSeq, quarterStartSeq } from '../../supabase/functions/_shared/logic/quranPositions.ts';
+import { isValidThreshold } from '../../supabase/functions/_shared/logic/autoElimination.ts';
 
 type Row = Record<string, any>;
 type World = { userId: string | null; tables: Record<string, Row[]>; today?: string };
@@ -71,6 +72,10 @@ function visible(name: string, r: Row): boolean {
     }
     case 'auto_elimination_runs':
       return profile(me)?.role === 'admin';
+    case 'auto_elimination_batch_config':
+      return batches.has(r.batch_id);
+    case 'auto_elimination_run_batches':
+      return profile(me)?.role === 'admin' && batches.has(r.batch_id);
     case 'batch_memberships':
       return batches.has(r.batch_id);
     case 'distant_review_completions': {
@@ -350,9 +355,40 @@ function saveProgramSettings(body: any, batchId: string, today: string) {
   return { data: { success: true, result: { segment: row, from_program_day: from }, message: 'تم حفظ المقدار اليومي، ويسري ابتداءً من يوم البرنامج التالي' }, error: null };
 }
 
+/** Same rules as public.auto_elimination_configure (tests/auto-elimination-db.test.ts covers the real one). */
+function configureAutoElimination(body: any, today: string) {
+  const fail = (error: string) => ({ data: { error }, error: null });
+  if (!isMaster()) return fail('هذا الإجراء متاح للمشرفة العامة فقط');
+  if (!table('batches').some((b) => b.id === body.batch_id && !b.archived_at)) return fail('الدفعة غير موجودة أو مؤرشفة');
+  if (body.threshold != null && !isValidThreshold(body.threshold)) return fail('عدد أيام التقصير يجب أن يكون عددًا صحيحًا من 1 إلى 30');
+  const rows = table('auto_elimination_batch_config');
+  const old = rows.find((r) => r.batch_id === body.batch_id) || null;
+  const enabled = body.enabled ?? old?.enabled ?? false;
+  const threshold = body.threshold ?? old?.threshold ?? 3;
+  const from = body.effective_from ?? old?.effective_from ?? null;
+  if (enabled && !old?.enabled && !body.effective_from) return fail('اختاري تاريخ بدء احتساب التقصير قبل التفعيل');
+  if (body.effective_from && body.effective_from !== old?.effective_from && body.effective_from < today) return fail('لا يمكن أن يبدأ احتساب التقصير بتاريخ ماضٍ');
+  if (enabled && !old?.enabled && body.effective_from < today) return fail('لا يمكن أن يبدأ احتساب التقصير بتاريخ ماضٍ');
+  if (old && old.enabled === enabled && old.effective_from === from && old.threshold === threshold)
+    return { data: { success: true, changed: false, config: old, message: 'لا تغيير: هذه هي إعدادات الدفعة الحالية' }, error: null };
+  const row = old ?? { batch_id: body.batch_id };
+  Object.assign(row, { enabled, effective_from: from, threshold, updated_at: new Date().toISOString(), updated_by: uid() });
+  if (!old) rows.push(row);
+  save();
+  const message = enabled && !old?.enabled
+    ? 'تم تفعيل الإقصاء المبدئي التلقائي لهذه الدفعة'
+    : enabled
+    ? 'تم حفظ إعدادات الإقصاء التلقائي لهذه الدفعة، وتُطبَّق من الفحص التالي'
+    : old?.enabled
+    ? 'تم إيقاف الإقصاء المبدئي التلقائي لهذه الدفعة؛ لم يُحذف السجل ولم تُعَد أي عضوة'
+    : 'تم حفظ الإعدادات؛ الإقصاء التلقائي ما زال متوقفًا لهذه الدفعة';
+  return { data: { success: true, changed: true, config: row, previous: old, message }, error: null };
+}
+
 function adminActions(body: any) {
   const batches = managedBatchIds();
   const today = programToday();
+  if (body.action === 'auto-elimination-configure') return configureAutoElimination(body, today);
   if (body.action === 'program-settings-save') {
     if (!batches.has(body.batch_id)) return { data: { error: 'لا تملكين صلاحية إدارة هذه الدفعة' }, error: null };
     return saveProgramSettings(body, body.batch_id, today);
@@ -407,3 +443,5 @@ export const supabase: any = {
     signInWithPassword: async () => ({ data: { user: null }, error: { message: 'e2e' } }),
   },
 };
+// Test hook: lets a scenario send a request exactly as the app would (e.g. a refused admin action).
+w.__e2e.supabase = supabase;

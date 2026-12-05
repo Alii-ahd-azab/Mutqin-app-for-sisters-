@@ -15,6 +15,7 @@
 import { addDays } from './programDate.ts';
 import { formatArabicDateWithDayName } from './calculations.ts';
 import { SEVERE_DELAY_THRESHOLD, type MemberDelayStatus } from './memberDelayStatus.ts';
+import { arabicDays, nearAutoElimination } from './autoElimination.ts';
 
 /** Overdue days in one category that make the warning serious (and alert the admins). */
 export const SERIOUS_DEBT_THRESHOLD = 3;
@@ -121,10 +122,12 @@ export function buildMemberNotifications(input: MemberNotificationInput): Member
   const debtsApply = input.isActive && input.hasStarted && !input.isCompleted;
 
   if (debtsApply) {
-    // One more NEW missed day in a track would trigger the automatic initial elimination.
+    // One more NEW missed day in a track would reach her batch's threshold (only passed while the rule is
+    // active for her batch).
     const auto = input.autoElimination;
-    if (auto && (auto.tasmiaNew >= auto.threshold - 1 || auto.revisionNew >= auto.threshold - 1)) {
-      const tracks = [auto.tasmiaNew >= auto.threshold - 1 ? 'التسميع' : '', auto.revisionNew >= auto.threshold - 1 ? 'المراجعة' : ''].filter(Boolean).join(' و');
+    const near = auto ? nearAutoElimination({ tasmia: auto.tasmiaNew, revision: auto.revisionNew }, auto.threshold) : null;
+    if (auto && near?.any) {
+      const tracks = [near.tasmia ? 'التسميع' : '', near.revision ? 'المراجعة' : ''].filter(Boolean).join(' و');
       out.push({
         id: 'auto-elimination-risk',
         key: `b:${b}:auto-risk:${input.today}`,
@@ -133,7 +136,7 @@ export function buildMemberNotifications(input: MemberNotificationInput): Member
         urgent: true,
         persistent: true,
         title: 'تنبيه: يوم فائت جديد آخر يؤدي إلى الإقصاء المبدئي التلقائي',
-        body: `لديكِ في ${tracks} أيام فائتة جديدة تقترب من حد الإقصاء التلقائي (${auto.threshold}). استدراك الأوراد الفائتة يُسقطها.`,
+        body: `لديكِ في ${tracks} أيام فائتة جديدة تقترب من حد الإقصاء التلقائي لدفعتكِ (${arabicDays(auto.threshold)}). استدراك الأوراد الفائتة يُسقطها.`,
         target: { kind: 'overview' },
       });
     }

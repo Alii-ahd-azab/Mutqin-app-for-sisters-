@@ -22,6 +22,7 @@ export const NEW_MIGRATIONS = [
   '20261204120200_obligation_ranges.sql',
   '20261204120300_member_status_events.sql',
   '20261204120400_auto_elimination_schedule.sql',
+  '20261205120000_auto_elimination_per_batch.sql',
 ];
 
 // Minimal stand-ins for the Supabase platform objects the schema references.
