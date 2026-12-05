@@ -3,6 +3,12 @@ import { BookOpen, BookmarkCheck, CalendarClock, History, ShieldAlert, X } from 
 import type { Batch, CycleInfo, EliminationConfig, GroupSettings, RestDay, TrackSegment } from '../types';
 import { api } from '../api/client';
 import {
+  arabicDays,
+  AUTO_THRESHOLD_DEFAULT,
+  AUTO_THRESHOLD_MAX,
+  AUTO_THRESHOLD_MIN,
+  eliminationConfigState,
+  isValidThreshold,
   dailyAmountLabel,
   dateOfProgramDay,
   formatArabicDateWithDayName,
@@ -29,6 +35,7 @@ interface Props {
   cycleInfo: CycleInfo;
   isMasterAdmin: boolean;
   autoEliminationConfig: EliminationConfig | null;
+  accessibleBatches: Batch[];
   onSaved: () => void;
 }
 
@@ -41,7 +48,7 @@ function describe(s: TrackSegment): string {
   return `المراجعة: ${amount}، يتكرر المقطع ${s.repetitions} ${s.repetitions === 1 ? 'مرة' : 'مرات'} قبل الانتقال`;
 }
 
-export const ProgramAmountsSettings: React.FC<Props> = ({ batch, settings, restDays, cycleInfo, isMasterAdmin, autoEliminationConfig, onSaved }) => {
+export const ProgramAmountsSettings: React.FC<Props> = ({ batch, settings, restDays, cycleInfo, isMasterAdmin, autoEliminationConfig, accessibleBatches, onSaved }) => {
   const plan = programPlanOf(settings);
   const elapsed = useMemo(
     () => (cycleInfo.has_started ? getActiveCycleDates(settings.start_date, cycleInfo.today_date, restDays, settings).length : 0),
@@ -269,31 +276,104 @@ export const ProgramAmountsSettings: React.FC<Props> = ({ batch, settings, restD
         <div className="text-[11px] text-stone-500">ورد التسميع لليوم: <strong>{obligationTitle(cycleInfo.tasmia_today)}</strong> — مدة الدورة بالإعدادات الحالية: {plan.totalDays} يوم برنامج</div>
       )}
 
-      <AutoEliminationCard isMasterAdmin={isMasterAdmin} config={autoEliminationConfig} today={cycleInfo.today_date} onSaved={onSaved} />
+      <AutoEliminationCard
+        isMasterAdmin={isMasterAdmin}
+        batches={accessibleBatches}
+        currentBatch={batch}
+        currentConfig={autoEliminationConfig}
+        today={cycleInfo.today_date}
+        onSaved={onSaved}
+      />
     </div>
   );
 };
 
-/** Automatic initial elimination: status for every admin; on/off and first date for master admins. */
-const AutoEliminationCard: React.FC<{ isMasterAdmin: boolean; config: EliminationConfig | null; today: string; onSaved: () => void }> = ({ isMasterAdmin, config, today, onSaved }) => {
-  const [from, setFrom] = useState(config?.effective_from && config.effective_from > today ? config.effective_from : today);
-  const [runs, setRuns] = useState<Awaited<ReturnType<typeof api.getAutoEliminationRuns>>>([]);
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+/*
+ * Automatic initial elimination, PER BATCH. Master admins choose the batch first, then see and edit THAT
+ * batch's own state, start date and threshold (stop / re-enable included); other admins see their batch's
+ * state read-only. Stopping keeps the saved date and threshold; re-enabling asks for a new start date
+ * (today or later) so the days missed while the rule was stopped never count.
+ */
+type RunRow = Awaited<ReturnType<typeof api.getAutoEliminationBatchRuns>>[number];
+
+const RUN_STATUS: Record<RunRow['status'], string> = {
+  evaluated: 'تم الفحص',
+  disabled: 'متوقف لهذه الدفعة',
+  skipped: 'لم يبدأ الاحتساب بعد',
+  stale: 'تغيّرت البيانات أثناء الفحص — يُعاد لاحقًا',
+  error: 'تعذر الفحص',
+};
+
+const AutoEliminationCard: React.FC<{
+  isMasterAdmin: boolean;
+  batches: Batch[];
+  currentBatch: Batch;
+  currentConfig: EliminationConfig | null;
+  today: string;
+  onSaved: () => void;
+}> = ({ isMasterAdmin, batches, currentBatch, currentConfig, today, onSaved }) => {
+  const selectable = useMemo(() => {
+    const list = batches.filter((b) => !b.archived_at);
+    return list.some((b) => b.id === currentBatch.id) ? list : [currentBatch, ...list];
+  }, [batches, currentBatch]);
+  const [selectedId, setSelectedId] = useState(currentBatch.id);
+  useEffect(() => setSelectedId(currentBatch.id), [currentBatch.id]);
+  const selectedBatch = selectable.find((b) => b.id === selectedId) || currentBatch;
+
+  // Saved configuration of every batch the caller may see (RLS); the dashboard's own copy for the
+  // current batch is used until the list arrives.
+  const [configs, setConfigs] = useState<Map<string, EliminationConfig> | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     let cancelled = false;
-    api.getAutoEliminationRuns(3).then((r) => !cancelled && setRuns(r));
+    api.getAutoEliminationConfigs().then((rows) => {
+      if (!cancelled) setConfigs(new Map(rows.map((r) => [r.batch_id as string, r])));
+    });
     return () => {
       cancelled = true;
     };
-  }, [config?.enabled, config?.effective_from]);
+  }, [reloadKey, currentConfig?.updated_at, currentConfig?.enabled]);
+  const cfg: EliminationConfig | null = configs ? configs.get(selectedId) ?? null : selectedId === currentBatch.id ? currentConfig : null;
+  const enabled = !!cfg?.enabled;
+  const state = eliminationConfigState(cfg, today);
 
-  const set = async (enabled: boolean) => {
+  const [threshold, setThreshold] = useState(String(cfg?.threshold ?? AUTO_THRESHOLD_DEFAULT));
+  const [from, setFrom] = useState(today);
+  const [confirm, setConfirm] = useState<null | 'stop' | 'enable'>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  // Switching batch (or a saved change) reloads that batch's own values. A stopped batch's form starts
+  // from today, never from its old start date.
+  useEffect(() => {
+    setThreshold(String(cfg?.threshold ?? AUTO_THRESHOLD_DEFAULT));
+    setFrom(enabled && cfg?.effective_from ? cfg.effective_from : today);
+    setConfirm(null);
+  }, [selectedId, cfg?.threshold, cfg?.effective_from, enabled, today]);
+  useEffect(() => setMsg(null), [selectedId]);
+
+  const [runs, setRuns] = useState<RunRow[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    api.getAutoEliminationBatchRuns(selectedId, 3).then((r) => !cancelled && setRuns(r));
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, reloadKey]);
+
+  const thresholdNum = /^\d+$/.test(threshold.trim()) ? Number(threshold.trim()) : NaN;
+  const thresholdOk = isValidThreshold(thresholdNum);
+  const fromChanged = !enabled || from !== cfg?.effective_from;
+  const fromOk = /^\d{4}-\d{2}-\d{2}$/.test(from) && (!fromChanged || from >= today);
+  const dirty = !cfg || thresholdNum !== cfg.threshold || (enabled && from !== cfg.effective_from);
+
+  const submit = async (payload: { enabled?: boolean; effectiveFrom?: string; threshold?: number }) => {
     setBusy(true);
     setMsg(null);
     try {
-      const res = await api.adminConfigureAutoElimination(enabled, enabled ? from : null);
+      const res = await api.adminConfigureAutoElimination({ batchId: selectedId, ...payload });
       setMsg({ ok: true, text: res.message });
+      setConfirm(null);
+      setReloadKey((k) => k + 1);
       onSaved();
     } catch (e: any) {
       setMsg({ ok: false, text: e?.message || 'تعذر الحفظ' });
@@ -302,44 +382,178 @@ const AutoEliminationCard: React.FC<{ isMasterAdmin: boolean; config: Eliminatio
     }
   };
 
-  const active = !!config?.enabled && !!config.effective_from;
+  const apply = () =>
+    enabled
+      ? submit({ threshold: thresholdNum, ...(from !== cfg?.effective_from ? { effectiveFrom: from } : {}) })
+      : submit({ threshold: thresholdNum });
+
+  const statusText =
+    state === 'active'
+      ? `مفعّل — يُحتسب التقصير منذ ${formatArabicDateWithDayName(cfg!.effective_from!)}`
+      : state === 'not_yet_effective'
+      ? `مفعّل — يبدأ احتساب التقصير ${formatArabicDateWithDayName(cfg!.effective_from!)}`
+      : 'الإقصاء التلقائي متوقف لهذه الدفعة';
+
   return (
-    <div id="auto-elimination-settings" className="p-4 rounded-2xl bg-rose-50/50 border border-rose-200 space-y-2 text-xs">
+    <div id="auto-elimination-settings" className="p-4 rounded-2xl bg-rose-50/50 border border-rose-200 space-y-3 text-xs">
       <div className="font-bold text-sm text-rose-950 flex items-center gap-2">
         <ShieldAlert className="w-4 h-4 text-rose-700" />
         الإقصاء المبدئي التلقائي
       </div>
       <p className="text-rose-900/90 leading-relaxed">
-        يُقصى العضو مبدئيًا (إقصاء قابل للتراجع، دون حذف) عند بلوغه {config?.threshold ?? 3} أيام فائتة <strong>جديدة</strong> في التسميع أو في المراجعة الذاتية. ما فات قبل بدء العمل بالقاعدة — أو قبل إعادة التفعيل — لا يُحتسب. يعمل الفحص تلقائيًا كل صباح بعد الساعة 5:00 بتوقيت القاهرة دون حاجة لفتح الموقع.
+        لكل دفعة إعدادها الخاص. يُقصى العضو مبدئيًا (إقصاء قابل للتراجع، دون حذف) عندما تبلغ أيامه الفائتة <strong>الجديدة</strong> في
+        التسميع وحده <strong>أو</strong> في المراجعة الذاتية وحدها عددَ أيام التقصير المحدد للدفعة — لا يُجمع المساران معًا، ولا يلزم أن تكون
+        الأيام متتالية، واستدراك الفائت يُسقطه. ما فات قبل تاريخ بدء الاحتساب — أو أثناء إيقاف القاعدة — لا يُحتسب. يعمل الفحص تلقائيًا كل
+        صباح بعد الساعة 5:00 بتوقيت القاهرة دون حاجة لفتح الموقع.
       </p>
-      <div id="auto-elimination-status" className="font-bold text-rose-950">
-        الحالة: {active ? `مفعّل منذ ${formatArabicDateWithDayName(config!.effective_from!)}` : 'غير مفعّل'}
-      </div>
-      {runs[0] && (
-        <div className="text-[11px] text-stone-600">
-          آخر فحص تلقائي: {new Date(runs[0].started_at).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })} — {runs[0].status === 'ok' ? 'تم' : runs[0].status === 'disabled' ? 'القاعدة غير مفعّلة' : runs[0].status}
-          {runs[0].eliminated > 0 ? ` — أُقصي ${runs[0].eliminated}` : ''}
-        </div>
-      )}
-      {isMasterAdmin && (
-        <div className="flex items-end gap-2 flex-wrap pt-1">
-          {!active && (
-            <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600">
-              <span>يبدأ احتساب الأيام الفائتة من</span>
-              <input id="auto-elimination-from" type="date" min={today} value={from} onChange={(e) => setFrom(e.target.value)} className="px-3 py-2 rounded-xl border border-stone-200 bg-white" />
-            </label>
-          )}
-          <button
-            id={active ? 'auto-elimination-disable' : 'auto-elimination-enable'}
+
+      {isMasterAdmin && selectable.length > 0 && (
+        <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600 max-w-xs">
+          <span>الدفعة</span>
+          <select
+            id="auto-elimination-batch"
+            value={selectedId}
+            onChange={(e) => setSelectedId(e.target.value)}
             disabled={busy}
-            onClick={() => set(!active)}
-            className={`px-4 py-2 rounded-xl font-bold text-white disabled:opacity-50 cursor-pointer ${active ? 'bg-stone-600 hover:bg-stone-700' : 'bg-rose-700 hover:bg-rose-800'}`}
+            className="px-3 py-2 rounded-xl border border-stone-200 bg-white text-sm text-stone-900"
           >
-            {active ? 'إيقاف الإقصاء التلقائي' : 'تفعيل الإقصاء التلقائي'}
-          </button>
+            {selectable.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      <div className="rounded-xl bg-white/80 border border-rose-100 p-3 space-y-1">
+        <div id="auto-elimination-batch-name" className="font-bold text-stone-900">
+          الدفعة: «{selectedBatch.name}»
+        </div>
+        <div id="auto-elimination-status" className={`font-bold ${enabled ? 'text-rose-900' : 'text-stone-600'}`} data-state={state}>
+          {statusText}
+        </div>
+        <div id="auto-elimination-current-threshold" className="text-stone-700">
+          عدد أيام التقصير المؤدية للإقصاء: <strong>{arabicDays(cfg?.threshold ?? AUTO_THRESHOLD_DEFAULT)}</strong>
+          {!cfg && ' (القيمة الافتراضية؛ لم تُحفظ إعدادات لهذه الدفعة بعد)'}
+        </div>
+        {!enabled && cfg?.effective_from && (
+          <div className="text-[11px] text-stone-500">آخر تاريخ بدء محفوظ: {formatArabicDateWithDayName(cfg.effective_from)} (يُطلب تاريخ جديد عند إعادة التفعيل)</div>
+        )}
+        {runs[0] && (
+          <div id="auto-elimination-last-run" className="text-[11px] text-stone-600">
+            آخر فحص تلقائي: {new Date(runs[0].created_at).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })} — {RUN_STATUS[runs[0].status] || runs[0].status}
+            {runs[0].eliminated > 0 ? ` — أُقصي ${runs[0].eliminated}` : ''}
+          </div>
+        )}
+      </div>
+
+      {isMasterAdmin && (
+        <div className="space-y-2">
+          <div className="flex items-end gap-2 flex-wrap">
+            <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600">
+              <span>بدء احتساب التقصير من</span>
+              <input
+                id="auto-elimination-from"
+                type="date"
+                min={today}
+                value={from}
+                onChange={(e) => setFrom(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-stone-200 bg-white"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] font-bold text-stone-600">
+              <span>عدد أيام التقصير المؤدية للإقصاء</span>
+              <input
+                id="auto-elimination-threshold"
+                type="number"
+                inputMode="numeric"
+                min={AUTO_THRESHOLD_MIN}
+                max={AUTO_THRESHOLD_MAX}
+                step={1}
+                value={threshold}
+                onChange={(e) => setThreshold(e.target.value)}
+                className="w-24 px-3 py-2 rounded-xl border border-stone-200 bg-white"
+              />
+            </label>
+          </div>
+          {!thresholdOk && (
+            <div id="auto-elimination-threshold-error" className="text-[11px] font-semibold text-rose-800">
+              أدخلي عددًا صحيحًا من {AUTO_THRESHOLD_MIN} إلى {AUTO_THRESHOLD_MAX}
+            </div>
+          )}
+          {!fromOk && <div className="text-[11px] font-semibold text-rose-800">تاريخ بدء الاحتساب لا يكون في الماضي</div>}
+          {enabled && from !== cfg?.effective_from && fromOk && (
+            <div className="text-[11px] text-amber-800">تغيير تاريخ البدء يبدأ احتسابًا جديدًا: ما فات قبله لا يُحتسب.</div>
+          )}
+          <p className="text-[11px] text-stone-500">يُطبَّق الحد الجديد من الفحص التالي، ولا يُقصى أحد لحظة الحفظ.</p>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              id="auto-elimination-save"
+              disabled={busy || !thresholdOk || !fromOk || !dirty}
+              onClick={apply}
+              className="px-4 py-2 rounded-xl font-bold text-white bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 cursor-pointer"
+            >
+              تطبيق الإعدادات
+            </button>
+            {enabled ? (
+              <button
+                id="auto-elimination-stop"
+                disabled={busy}
+                onClick={() => setConfirm('stop')}
+                className="px-4 py-2 rounded-xl font-bold text-white bg-stone-700 hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+              >
+                إيقاف الإقصاء التلقائي
+              </button>
+            ) : (
+              <button
+                id="auto-elimination-enable"
+                disabled={busy || !thresholdOk || !fromOk}
+                onClick={() => setConfirm('enable')}
+                className="px-4 py-2 rounded-xl font-bold text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-50 cursor-pointer"
+              >
+                تفعيل الإقصاء التلقائي
+              </button>
+            )}
+          </div>
+
+          {confirm && (
+            <div id="auto-elimination-confirm" role="alertdialog" aria-modal="true" className="p-3 rounded-xl border-2 border-rose-300 bg-white space-y-2">
+              <p className="font-bold text-stone-900 leading-relaxed">
+                {confirm === 'stop'
+                  ? `هل تريدين إيقاف الإقصاء التلقائي لدفعة «${selectedBatch.name}»؟ لن يتم حذف السجل أو إعادة تفعيل العضوات المقصيات، وتبقى الإعدادات محفوظة.`
+                  : `تفعيل الإقصاء التلقائي لدفعة «${selectedBatch.name}» ابتداءً من ${formatArabicDateWithDayName(from)}، بحد ${arabicDays(thresholdNum)} فائتة جديدة في التسميع أو في المراجعة (كل مسار على حدة)؟ ما فات قبل هذا التاريخ لا يُحتسب.`}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  id="auto-elimination-confirm-yes"
+                  disabled={busy}
+                  onClick={() =>
+                    confirm === 'stop' ? submit({ enabled: false }) : submit({ enabled: true, effectiveFrom: from, threshold: thresholdNum })
+                  }
+                  className={`px-4 py-2 rounded-xl font-bold text-white disabled:opacity-50 cursor-pointer ${confirm === 'stop' ? 'bg-stone-700' : 'bg-rose-700'}`}
+                >
+                  {confirm === 'stop' ? 'نعم، أوقفي الإقصاء التلقائي' : 'نعم، فعّلي الإقصاء التلقائي'}
+                </button>
+                <button
+                  id="auto-elimination-confirm-no"
+                  disabled={busy}
+                  onClick={() => setConfirm(null)}
+                  className="px-4 py-2 rounded-xl font-bold text-stone-700 bg-stone-100 hover:bg-stone-200 cursor-pointer"
+                >
+                  تراجع
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
-      {msg && <div className={`text-[11px] font-semibold ${msg.ok ? 'text-emerald-800' : 'text-rose-800'}`}>{msg.text}</div>}
+      {msg && (
+        <div id="auto-elimination-message" className={`text-[11px] font-semibold ${msg.ok ? 'text-emerald-800' : 'text-rose-800'}`}>
+          {msg.text}
+        </div>
+      )}
     </div>
   );
 };

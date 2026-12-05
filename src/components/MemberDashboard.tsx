@@ -45,6 +45,9 @@ import {
   quarterOfSeq,
   pageOfSeq,
   currentNewMisses,
+  eliminationConfigState,
+  nearAutoElimination,
+  AUTO_THRESHOLD_DEFAULT,
   type SeqBounds,
 } from '../lib/calculations';
 import { buildMemberNotifications, type MemberNotification, type MemberNotificationTarget } from '../lib/notifications';
@@ -371,14 +374,15 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   const currentRevisionSpan = currentRevisionOb ? unitSpan(currentRevisionOb) : null;
   const currentRevisionCount = currentRevisionOb ? rangeUnitCount(currentRevisionOb.startSeq, currentRevisionOb.endSeq, currentRevisionOb.unit) : 0;
 
-  // Automatic initial elimination: her NEW misses since her baseline (same rule as the scheduled job).
-  const autoRuleActive =
-    !!autoEliminationConfig?.enabled && !!autoEliminationConfig.effective_from && cycleInfo.today_date >= autoEliminationConfig.effective_from;
+  // Automatic initial elimination: her NEW misses since her baseline (same rule as the scheduled job), only
+  // while the rule is active for HER batch, measured against her batch's own threshold.
+  const autoRuleActive = eliminationConfigState(autoEliminationConfig, cycleInfo.today_date) === 'active';
   const myLatestCheck = eliminationChecks.find((c) => c.user_id === currentUser.id);
   const myNewMisses = autoRuleActive
     ? currentNewMisses({ missedQuartersCount: userQuarterStatus.pastMissedQuartersCount, missedRevisionDaysCount: userRevisionStatus.pastMissedRevisionDaysCount }, myLatestCheck)
     : null;
-  const autoThreshold = autoEliminationConfig?.threshold ?? 3;
+  const autoThreshold = autoRuleActive ? autoEliminationConfig!.threshold : AUTO_THRESHOLD_DEFAULT;
+  const autoNear = nearAutoElimination(myNewMisses, autoThreshold);
   const myLastStatusEvent = statusEvents.find((e) => e.user_id === currentUser.id) || null;
 
   // Member's all-time statistics across the course
@@ -628,7 +632,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
               <h3 className="font-bold text-sm text-amber-950">
                 تنبيه بوجود أوراد متأخرة يلزم استدراكها
               </h3>
-              {myNewMisses && (myNewMisses.tasmia >= autoThreshold - 1 || myNewMisses.revision >= autoThreshold - 1) ? (
+              {autoNear.any ? (
                 <span id="auto-elimination-warning-badge" className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-200 text-rose-900 border border-rose-300">
                   تقصير جديد واحد آخر يؤدي إلى الإقصاء المبدئي التلقائي
                 </span>

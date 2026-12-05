@@ -4,11 +4,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  arabicDays,
+  autoEliminationReason,
   buildEliminationItems,
   currentNewMisses,
+  eliminationConfigState,
   evaluateMember,
+  isValidThreshold,
   memberEpoch,
+  nearAutoElimination,
 } from '../supabase/functions/_shared/logic/autoElimination.ts';
+import { buildMemberNotifications } from '../supabase/functions/_shared/logic/notifications.ts';
+import { SEVERE_DELAY_THRESHOLD } from '../supabase/functions/_shared/logic/memberDelayStatus.ts';
 
 const cycle = { id: 'c1', starts_on: '2026-11-01' };
 
@@ -81,4 +88,101 @@ test('items: nothing when disabled or before the effective date; already-checked
 test('currentNewMisses: the dashboards\' live counter toward the rule', () => {
   assert.equal(currentNewMisses({ missedQuartersCount: 4, missedRevisionDaysCount: 0 }, null), null);
   assert.deepEqual(currentNewMisses({ missedQuartersCount: 4, missedRevisionDaysCount: 1 }, { tasmia_allowance: 2, revision_allowance: 3 }), { tasmia: 2, revision: 0 });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Per-batch configuration and configurable threshold
+// ---------------------------------------------------------------------------------------------------
+
+test('threshold validation: whole numbers 1..30 only', () => {
+  for (const ok of [1, 2, 5, 30]) assert.equal(isValidThreshold(ok), true, String(ok));
+  for (const bad of [0, -1, 31, 2.5, NaN, Infinity, '5', '', null, undefined, {}]) assert.equal(isValidThreshold(bad), false, String(bad));
+});
+
+test('configuration state of a batch: missing / stopped / not yet effective / malformed / active', () => {
+  const today = '2026-12-08';
+  assert.equal(eliminationConfigState(null, today), 'disabled', 'no configuration = disabled');
+  assert.equal(eliminationConfigState({ enabled: false, effective_from: '2026-12-01', threshold: 5 }, today), 'disabled', 'stopped (date and threshold kept)');
+  assert.equal(eliminationConfigState({ enabled: true, effective_from: '2026-12-09', threshold: 5 }, today), 'not_yet_effective');
+  assert.equal(eliminationConfigState({ enabled: true, effective_from: null, threshold: 5 }, today), 'invalid');
+  assert.equal(eliminationConfigState({ enabled: true, effective_from: '2026-12-01', threshold: 0 }, today), 'invalid');
+  assert.equal(eliminationConfigState({ enabled: true, effective_from: '2026-12-01', threshold: 2.5 }, today), 'invalid');
+  assert.equal(eliminationConfigState({ enabled: true, effective_from: '2026-12-08', threshold: 5 }, today), 'active');
+});
+
+test('threshold 5, the user\'s example: miss, do, miss, miss, do, miss, do, miss → eliminated once 5 NEW misses are outstanding', () => {
+  const epoch = memberEpoch({ effectiveFrom: '2026-12-05', cycle });
+  const pattern = ['miss', 'do', 'miss', 'miss', 'do', 'miss', 'do', 'miss'];
+  let debt = 0;
+  let prev: any = null;
+  const eliminatedOnMorning: number[] = [];
+  for (let day = 0; day <= pattern.length; day++) {
+    const ev = evaluateMember({ debt: { tasmia: debt, revision: 0 }, previous: prev, epoch, threshold: 5 });
+    if (ev.eliminate) eliminatedOnMorning.push(day);
+    prev = { epoch_key: epoch.key, tasmia_allowance: ev.tasmiaAllowance, revision_allowance: ev.revisionAllowance };
+    if (day < pattern.length && pattern[day] === 'miss') debt++;
+  }
+  assert.deepEqual(eliminatedOnMorning, [8], 'the 5th (non-consecutive) miss becomes a past day on the morning after day 8');
+});
+
+test('the two tracks are never added together: 3 Tasmi\'a + 2 revision ≠ 5; 5 in one track = 5', () => {
+  const epoch = memberEpoch({ effectiveFrom: '2026-12-05', cycle });
+  const first = { epoch_key: epoch.key, tasmia_allowance: 0, revision_allowance: 0 };
+  const ev = (t: number, r: number) => evaluateMember({ debt: { tasmia: t, revision: r }, previous: first, epoch, threshold: 5 });
+  assert.equal(ev(3, 2).eliminate, false);
+  assert.equal(ev(4, 4).eliminate, false);
+  assert.deepEqual([ev(5, 0).eliminate, ev(5, 0).reasonCode], [true, 'tasmia_misses']);
+  assert.deepEqual([ev(0, 5).eliminate, ev(0, 5).reasonCode], [true, 'revision_misses']);
+  assert.deepEqual([ev(6, 5).reasonCode], ['both']);
+});
+
+test('items use the batch\'s threshold; nothing for a missing, stopped or malformed configuration', () => {
+  const delay = (n: number) => ({ missedQuartersCount: n, missedRevisionDaysCount: 0, missedQuarters: [], missedRevisionDates: [] }) as any;
+  const base = {
+    today: '2026-12-10', cycle, members: [{ id: 'm1' }], delays: new Map([['m1', delay(4)]]),
+    previousByUser: new Map([['m1', { user_id: 'm1', program_date: '2026-12-09', cycle_id: 'c1', epoch_key: 'c1|effective_date|2026-12-05', epoch_started_on: '2026-12-05', tasmia_debt: 0, revision_debt: 0, tasmia_allowance: 0, revision_allowance: 0, tasmia_new: 0, revision_new: 0, outcome: 'ok' as const }]]),
+    restoreByUser: new Map(), checkedToday: new Set<string>(), joinedOn: () => undefined, dateLabel: (d: string) => d,
+  };
+  const at = (threshold: number) => buildEliminationItems({ ...base, config: { enabled: true, effective_from: '2026-12-05', threshold } })[0];
+  assert.equal(at(3).eliminate, true);
+  assert.equal(at(5).eliminate, false, '4 new misses below 5');
+  assert.equal(at(4).eliminate, true);
+  assert.match(at(4).reason_text!, /4 أيام تسميع فائتة جديدة منذ 2026-12-05 \(الحد 4 أيام\)/);
+  assert.equal(buildEliminationItems({ ...base, config: null as any }).length, 0);
+  assert.equal(buildEliminationItems({ ...base, config: { enabled: false, effective_from: '2026-12-05', threshold: 3 } }).length, 0);
+  assert.equal(buildEliminationItems({ ...base, config: { enabled: true, effective_from: '2026-12-05', threshold: 0 } }).length, 0);
+});
+
+test('re-enabling with a new start date starts a new baseline: misses from the stopped interval become allowance', () => {
+  const before = memberEpoch({ effectiveFrom: '2026-12-05', cycle });
+  const after = memberEpoch({ effectiveFrom: '2026-12-20', cycle });
+  assert.notEqual(before.key, after.key);
+  const prev = { epoch_key: before.key, tasmia_allowance: 0, revision_allowance: 0 };
+  const ev = evaluateMember({ debt: { tasmia: 7, revision: 2 }, previous: prev, epoch: after, threshold: 3 });
+  assert.deepEqual([ev.tasmiaAllowance, ev.tasmiaNew, ev.revisionNew, ev.eliminate], [7, 0, 0, false]);
+});
+
+test('warning «one more new miss»: dynamic threshold; never while the rule is off', () => {
+  assert.deepEqual(nearAutoElimination({ tasmia: 4, revision: 0 }, 5), { tasmia: true, revision: false, any: true });
+  assert.equal(nearAutoElimination({ tasmia: 2, revision: 2 }, 5).any, false);
+  assert.equal(nearAutoElimination({ tasmia: 2, revision: 0 }, 3).any, true);
+  assert.equal(nearAutoElimination(null, 5).any, false, 'rule off for her batch');
+  const base = {
+    batchId: 'b', today: '2026-12-10', isActive: true, hasStarted: true, isCompleted: false, isRestDay: false,
+    tasmia: { pastMissedCount: 4, requiredQuarter: 3 }, revision: { pastMissedDates: [] },
+    distant: { overdue: [], todayAssignment: null, hasCompletedToday: false },
+  };
+  const n5 = buildMemberNotifications({ ...base, autoElimination: { tasmiaNew: 4, revisionNew: 0, threshold: 5 } }).find((n) => n.kind === 'auto-elimination-risk');
+  assert.ok(n5);
+  assert.match(n5!.body, /\(5 أيام\)/);
+  assert.equal(buildMemberNotifications({ ...base, autoElimination: { tasmiaNew: 3, revisionNew: 0, threshold: 5 } }).some((n) => n.kind === 'auto-elimination-risk'), false);
+  assert.equal(buildMemberNotifications({ ...base, autoElimination: null }).some((n) => n.kind === 'auto-elimination-risk'), false);
+});
+
+test('Arabic day counts; the separate severe-delay threshold is unchanged', () => {
+  assert.deepEqual([1, 2, 3, 10, 11, 30].map(arabicDays), ['يوم واحد', 'يومان', '3 أيام', '10 أيام', '11 يومًا', '30 يومًا']);
+  assert.equal(SEVERE_DELAY_THRESHOLD, 3);
+  const epoch = memberEpoch({ effectiveFrom: '2026-12-05', cycle });
+  const ev = evaluateMember({ debt: { tasmia: 0, revision: 11 }, previous: { epoch_key: epoch.key, tasmia_allowance: 0, revision_allowance: 0 }, epoch, threshold: 11 });
+  assert.equal(autoEliminationReason(ev, 'x', 11), 'إقصاء مبدئي تلقائي: 11 يومًا مراجعة فائتة جديدة منذ x (الحد 11 يومًا)');
 });

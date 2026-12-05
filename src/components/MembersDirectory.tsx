@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { Batch, DirectoryMember, EliminationCheckRow, EliminationConfig, MemberStatusEventRow, User } from '../types';
 import { api } from '../api/client';
-import { currentNewMisses, formatArabicDateWithDayName, missedTasmiaLabel } from '../lib/calculations';
+import { AUTO_THRESHOLD_DEFAULT, currentNewMisses, eliminationConfigState, formatArabicDateWithDayName, missedTasmiaLabel } from '../lib/calculations';
 import { ALL_SECTIONS, compareNames, matchesQuery, nameKey, type NameKey } from '../lib/arabicNames';
 import { ACTION_ICON, ACTION_TONE } from './actionButtonStyles';
 import { AlphabetRail } from './AlphabetRail';
@@ -216,8 +216,9 @@ export const MembersDirectory: React.FC<MembersDirectoryProps> = ({
     return map;
   }, [statusEvents]);
   const checksById = useMemo(() => new Map(eliminationChecks.map((c) => [c.user_id, c])), [eliminationChecks]);
-  const autoActive = !!autoEliminationConfig?.enabled && !!autoEliminationConfig.effective_from && todayDate >= autoEliminationConfig.effective_from;
-  const threshold = autoEliminationConfig?.threshold ?? 3;
+  // The viewed batch's own rule (progress is only shown for that batch's members).
+  const autoActive = eliminationConfigState(autoEliminationConfig, todayDate) === 'active';
+  const threshold = autoActive ? autoEliminationConfig!.threshold : AUTO_THRESHOLD_DEFAULT;
 
   const activeCount = isAll
     ? (directory || []).filter((d) => d.user.is_active).length

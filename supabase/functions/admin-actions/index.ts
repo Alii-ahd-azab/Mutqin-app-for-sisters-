@@ -11,9 +11,15 @@ import {
 } from '../_shared/auth.ts';
 // The program date (the day starts at 05:00 Africa/Cairo).
 import { programDate } from '../_shared/logic/programDate.ts';
-import { programDayOfDate } from '../_shared/logic/calculations.ts';
+import { formatArabicDateWithDayName, programDayOfDate } from '../_shared/logic/calculations.ts';
 import { buildProgramSettings } from '../_shared/logic/programState.ts';
 import type { RestDay } from '../_shared/logic/programTypes.ts';
+import {
+  arabicDays,
+  AUTO_THRESHOLD_MAX,
+  AUTO_THRESHOLD_MIN,
+  isValidThreshold,
+} from '../_shared/logic/autoElimination.ts';
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2';
 
 /*
@@ -686,22 +692,34 @@ Deno.serve(async (req) => {
 
     /*
      * ====================================
-     * AUTOMATIC INITIAL ELIMINATION: on/off + first program date (master admins only)
+     * AUTOMATIC INITIAL ELIMINATION of ONE batch: on/off, first program date, threshold (master admins only)
      * ====================================
+     * Omitted fields keep the batch's saved value; stopping (enabled: false) changes nothing else.
      */
     if (action === 'auto-elimination-configure') {
       requireMaster(caller);
 
-      if (
-        body.effective_from != null &&
-        !isIsoDate(body.effective_from)
-      ) {
+      if (!isUuid(body.batch_id)) {
+        throw new HttpError('اختاري الدفعة أولاً', 400);
+      }
+      if (body.enabled != null && typeof body.enabled !== 'boolean') {
+        throw new HttpError('حالة الإقصاء التلقائي غير صالحة', 400);
+      }
+      if (body.effective_from != null && !isIsoDate(body.effective_from)) {
         throw new HttpError('تاريخ البداية غير صالح', 400);
+      }
+      if (body.threshold != null && !isValidThreshold(body.threshold)) {
+        throw new HttpError(
+          `عدد أيام التقصير يجب أن يكون عددًا صحيحًا من ${AUTO_THRESHOLD_MIN} إلى ${AUTO_THRESHOLD_MAX}`,
+          400
+        );
       }
 
       const { data, error } = await admin.rpc('auto_elimination_configure', {
-        p_enabled: body.enabled === true,
+        p_batch_id: body.batch_id,
+        p_enabled: body.enabled ?? null,
         p_effective_from: body.effective_from ?? null,
+        p_threshold: body.threshold ?? null,
         p_actor: caller.id,
       });
 
@@ -717,12 +735,21 @@ Deno.serve(async (req) => {
         );
       }
 
+      const cfg = data.config;
+      const wasEnabled = !!data.previous?.enabled;
       return json({
         success: true,
-        config: data,
-        message: data.enabled
-          ? `تم تفعيل الإقصاء المبدئي التلقائي ابتداءً من ${data.effective_from}`
-          : 'تم إيقاف الإقصاء المبدئي التلقائي',
+        changed: data.changed,
+        config: cfg,
+        message: !data.changed
+          ? 'لا تغيير: هذه هي إعدادات الدفعة الحالية'
+          : cfg.enabled && !wasEnabled
+          ? `تم تفعيل الإقصاء المبدئي التلقائي لهذه الدفعة ابتداءً من ${formatArabicDateWithDayName(cfg.effective_from)} (الحد: ${arabicDays(cfg.threshold)})`
+          : cfg.enabled
+          ? `تم حفظ إعدادات الإقصاء التلقائي لهذه الدفعة (الحد: ${arabicDays(cfg.threshold)})، وتُطبَّق من الفحص التالي`
+          : wasEnabled
+          ? 'تم إيقاف الإقصاء المبدئي التلقائي لهذه الدفعة؛ لم يُحذف السجل ولم تُعَد أي عضوة'
+          : `تم حفظ الإعدادات (الحد: ${arabicDays(cfg.threshold)})؛ الإقصاء التلقائي ما زال متوقفًا لهذه الدفعة`,
       });
     }
 

@@ -1445,6 +1445,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             cycleInfo={cycleInfo}
             isMasterAdmin={isMasterAdmin}
             autoEliminationConfig={autoEliminationConfig}
+            accessibleBatches={accessibleBatches}
             onSaved={onRefresh}
           />
 
