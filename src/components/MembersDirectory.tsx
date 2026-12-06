@@ -205,8 +205,11 @@ export const MembersDirectory: React.FC<MembersDirectoryProps> = ({
 
   const jumpTo = (section: string, smooth: boolean) => {
     jumpLockUntil.current = Date.now() + (smooth ? 900 : 250);
-    const el = document.getElementById(`members-section-${ALL_SECTIONS.indexOf(section)}`);
-    el?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+    // Scroll the <section>, not its sticky heading: a heading whose section is already above the viewport
+    // is rendered pinned at the END of its section, so aligning the heading landed on the section's last
+    // member when moving upward. The section's box always starts at its heading.
+    const heading = document.getElementById(`members-section-${ALL_SECTIONS.indexOf(section)}`);
+    heading?.closest('section')?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
     setActiveSection(section);
   };
 
@@ -319,11 +322,11 @@ export const MembersDirectory: React.FC<MembersDirectoryProps> = ({
           )}
 
           {sections.map(({ section, rows: sectionRows }) => (
-            <section key={section} aria-label={`الأسماء التي تبدأ بـ ${section}`}>
+            <section key={section} aria-label={`الأسماء التي تبدأ بـ ${section}`} className="scroll-mt-24">
               <h4
                 id={`members-section-${ALL_SECTIONS.indexOf(section)}`}
                 data-members-section={section}
-                className="sticky top-16 z-[5] scroll-mt-24 px-3 py-1 rounded-lg bg-stone-100/95 backdrop-blur-xs border border-stone-200 text-xs font-bold text-emerald-900"
+                className="sticky top-16 z-[5] px-3 py-1 rounded-lg bg-stone-100/95 backdrop-blur-xs border border-stone-200 text-xs font-bold text-emerald-900"
               >
                 {section}
                 <span className="text-stone-400 font-normal ms-2">({sectionRows.length})</span>
